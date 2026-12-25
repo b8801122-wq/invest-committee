@@ -1,9 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "invest-committee-mcp",
+  "name": "invest-committee",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-25",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": true,
   "observability": {
     "enabled": true,
     "logs": {
