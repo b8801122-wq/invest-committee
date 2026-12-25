@@ -143,6 +143,51 @@ describe("Cloudflare Worker Streamable HTTP MCP endpoint", () => {
     expect(result.content[0]?.type).toBe("text");
   });
 
+  it("executes evaluate_risk_radar in ETF mode and low-coverage equity mode via /mcp", async () => {
+    const etfRes = await postMcp({
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: {
+        name: "evaluate_risk_radar",
+        arguments: {
+          stock_code: "0050",
+          asset_type: "etf",
+          single_day_change_pct: 2.53,
+          abnormal_move_trigger: "none",
+          has_investigation_or_disposal_or_delisting: false,
+        },
+      },
+    });
+    expect(etfRes.status).toBe(200);
+    const etfJson = await parseMcpResponse(etfRes);
+    const etfStructured = (etfJson.result as { structuredContent: Record<string, unknown> })
+      .structuredContent;
+    expect(etfStructured.asset_type_used).toBe("etf");
+    expect(etfStructured.data_coverage_pct).toBe(100);
+    expect(etfStructured.light).toBe("🟢");
+
+    const lowCovRes = await postMcp({
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: {
+        name: "evaluate_risk_radar",
+        arguments: {
+          stock_code: "PLTR",
+          single_day_change_pct: 0.16,
+        },
+      },
+    });
+    expect(lowCovRes.status).toBe(200);
+    const lowCovJson = await parseMcpResponse(lowCovRes);
+    const lowCovStructured = (lowCovJson.result as { structuredContent: Record<string, unknown> })
+      .structuredContent;
+    expect(lowCovStructured.light).toBe("⚪");
+    expect(lowCovStructured.risk_level).toBe("資料不足");
+    expect(lowCovStructured.neutral_filled_score).toBe(53.75);
+  });
+
   it("executes get_committee_guide tool", async () => {
     const res = await postMcp({
       jsonrpc: "2.0",

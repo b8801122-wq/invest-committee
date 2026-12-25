@@ -117,6 +117,76 @@ describe("evaluateRiskRadar", () => {
     });
     expect(res.weights.financial).toBeCloseTo(0.45, 2);
     expect(res.neutral_defaults_used.length).toBeGreaterThan(0);
+    expect(res.data_coverage_pct).toBe(0);
+    expect(res.light).toBe("⚪");
+    expect(res.risk_level).toBe("資料不足");
+  });
+
+  it("prevents low-coverage US equity (e.g. BRK.B with only quote data) from being misclassified as red high risk", () => {
+    const res = evaluateRiskRadar({
+      stock_code: "BRK.B",
+      single_day_change_pct: 0.41,
+    });
+    expect(res.data_coverage_pct).toBe(10);
+    expect(res.score_confidence).toBe("低（資料不足）");
+    expect(res.neutral_filled_score).toBe(53.75);
+    expect(res.observed_score).toBe(100);
+    expect(res.light).toBe("⚪");
+    expect(res.risk_level).toBe("資料不足");
+    expect(res.total_score).toBe(75);
+    expect(res.self_check.passed).toBe(true);
+  });
+
+  it("still flags red high risk on low coverage when observed trading signals crash or compliance veto triggers", () => {
+    const crash = evaluateRiskRadar({
+      stock_code: "CRASH",
+      single_day_change_pct: -9.8,
+      abnormal_move_trigger: "limit_down",
+    });
+    expect(crash.data_coverage_pct).toBe(20);
+    expect(crash.observed_score).toBe(0);
+    expect(crash.light).toBe("🔴");
+    expect(crash.risk_level).toBe("高風險");
+
+    const veto = evaluateRiskRadar({
+      stock_code: "VETO",
+      has_investigation_or_disposal_or_delisting: true,
+    });
+    expect(veto.veto_triggered).toBe(true);
+    expect(veto.light).toBe("🔴");
+    expect(veto.total_score).toBeLessThanOrEqual(59);
+  });
+
+  it("evaluates ETFs without penalizing missing corporate financials or CCC", () => {
+    const twEtf = evaluateRiskRadar({
+      stock_code: "0050",
+      asset_type: "etf",
+      single_day_change_pct: 2.53,
+      abnormal_move_trigger: "none",
+      has_investigation_or_disposal_or_delisting: false,
+    });
+    expect(twEtf.asset_type_used).toBe("etf");
+    expect(twEtf.dimension_scores.financial).toBeNull();
+    expect(twEtf.dimension_scores.operation).toBeNull();
+    expect(twEtf.weights.financial).toBe(0);
+    expect(twEtf.weights.operation).toBe(0);
+    expect(twEtf.data_coverage_pct).toBe(100);
+    expect(twEtf.score_confidence).toBe("高");
+    expect(twEtf.total_score).toBe(100);
+    expect(twEtf.light).toBe("🟢");
+    expect(twEtf.neutral_defaults_used).toEqual([]);
+
+    const usEtf = evaluateRiskRadar({
+      stock_code: "SCHG",
+      asset_type: "etf",
+      single_day_change_pct: 0.66,
+      abnormal_move_trigger: "none",
+    });
+    expect(usEtf.data_coverage_pct).toBeCloseTo(66.7, 1);
+    expect(usEtf.score_confidence).toBe("中");
+    expect(usEtf.total_score).toBe(85);
+    expect(usEtf.light).toBe("🟢");
+    expect(usEtf.neutral_defaults_used).toEqual(["合規紅線（近12月立案/處置）"]);
   });
 });
 

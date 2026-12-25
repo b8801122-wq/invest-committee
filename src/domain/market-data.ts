@@ -18,6 +18,7 @@ const USER_AGENT =
 
 export interface YahooChartResult {
   yahoo_symbol: string;
+  instrument_type: string | null;
   currency: string | null;
   exchange_name: string | null;
   short_name: string | null;
@@ -55,6 +56,7 @@ export interface StockSnapshotResult {
   input_symbol: string;
   stock_code: string;
   market: MarketCode | null;
+  asset_type_hint: "equity" | "etf" | "unknown";
   route_reason: string;
   company_name: string | null;
   currency: string | null;
@@ -109,6 +111,7 @@ interface RawYahooResponse {
     result?: Array<{
       meta?: {
         symbol?: string;
+        instrumentType?: string;
         currency?: string;
         exchangeName?: string;
         shortName?: string;
@@ -208,6 +211,7 @@ export async function fetchYahooHistory(
       return {
         data: {
           yahoo_symbol: meta.symbol ?? candidate,
+          instrument_type: meta.instrumentType ?? null,
           currency: meta.currency ?? null,
           exchange_name: meta.exchangeName ?? null,
           short_name: meta.shortName ?? meta.longName ?? null,
@@ -384,6 +388,19 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
   };
 }
 
+function inferAssetTypeHint(
+  market: MarketCode | null,
+  stockCode: string,
+  instrumentType: string | null,
+): "equity" | "etf" | "unknown" {
+  const upperType = instrumentType?.toUpperCase();
+  if (upperType === "ETF" || upperType === "MUTUALFUND") return "etf";
+  if (upperType === "EQUITY") return "equity";
+  // Taiwan ETFs conventionally start with "00" (e.g. 0050, 0056, 00878, 006208, 00919)
+  if (market === "TW" && /^00\d{2,4}[A-Z]?$/.test(stockCode)) return "etf";
+  return market ? "equity" : "unknown";
+}
+
 export async function fetchStockSnapshot(
   rawSymbol: string,
   marketHint?: MarketCode,
@@ -399,6 +416,7 @@ export async function fetchStockSnapshot(
         input_symbol: rawSymbol,
         stock_code: routed.normalizedCode,
         market: null,
+        asset_type_hint: "unknown",
         route_reason: routed.reason,
         company_name: null,
         currency: null,
@@ -435,6 +453,7 @@ export async function fetchStockSnapshot(
         input_symbol: rawSymbol,
         stock_code: routed.normalizedCode,
         market: routed.market,
+        asset_type_hint: inferAssetTypeHint(routed.market, routed.normalizedCode, null),
         route_reason: routed.reason,
         company_name: null,
         currency: null,
@@ -462,6 +481,7 @@ export async function fetchStockSnapshot(
   }
 
   const y = yahooRes.data;
+  const assetTypeHint = inferAssetTypeHint(routed.market, routed.normalizedCode, y.instrument_type);
   const sources = [y.data_source, ...(twExtras?.sources_used ?? [])];
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
@@ -474,12 +494,20 @@ export async function fetchStockSnapshot(
     );
   }
 
+  const missingFields =
+    assetTypeHint === "etf"
+      ? (twExtras?.missing_fields ?? []).filter(
+          (f) => !f.startsWith("tw_valuation") && !f.startsWith("tw_monthly_revenue"),
+        )
+      : (twExtras?.missing_fields ?? []);
+
   return {
     snapshot: {
       status: "ok",
       input_symbol: rawSymbol,
       stock_code: routed.normalizedCode,
       market: routed.market,
+      asset_type_hint: assetTypeHint,
       route_reason: routed.reason,
       company_name: y.short_name,
       currency: y.currency,
@@ -496,7 +524,7 @@ export async function fetchStockSnapshot(
       tw_compliance_and_daytrading: twExtras?.gate ?? null,
       data_sources: sources,
       degraded_reasons: degradedReasons,
-      missing_fields: twExtras?.missing_fields ?? [],
+      missing_fields: missingFields,
       fetch_time_utc: nowIso,
     },
     historical: y.historical,

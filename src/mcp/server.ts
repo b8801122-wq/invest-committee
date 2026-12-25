@@ -58,6 +58,7 @@ const SnapshotOutputSchema = z.object({
   input_symbol: z.string(),
   stock_code: z.string(),
   market: MarketEnum.nullable(),
+  asset_type_hint: z.enum(["equity", "etf", "unknown"]),
   route_reason: z.string(),
   company_name: z.string().nullable(),
   currency: z.string().nullable(),
@@ -245,11 +246,18 @@ const FundamentalOutputSchema = z.object({
 
 const RiskRadarOutputSchema = z.object({
   stock_code: z.string(),
+  asset_type_used: z.enum(["equity", "etf"]),
   total_score: z.number(),
-  risk_level: z.enum(["低風險", "中風險", "高風險"]),
-  light: z.enum(["🟢", "🟡", "🔴"]),
+  neutral_filled_score: z.number(),
+  observed_score: z.number().nullable(),
+  risk_level: z.enum(["低風險", "中風險", "高風險", "資料不足"]),
+  light: z.enum(["🟢", "🟡", "🔴", "⚪"]),
+  data_coverage_pct: z.number(),
+  provided_metrics_count: z.number(),
+  applicable_metrics_count: z.number(),
+  score_confidence: z.enum(["高", "中", "低（資料不足）"]),
   veto_triggered: z.boolean(),
-  operation_model_used: z.enum(["deferred_revenue", "non_deferred"]),
+  operation_model_used: z.enum(["deferred_revenue", "non_deferred", "not_applicable"]),
   ccc_growth_adjusted: z.boolean(),
   weights: z.object({
     financial: z.number(),
@@ -258,8 +266,8 @@ const RiskRadarOutputSchema = z.object({
     compliance: z.number(),
   }),
   dimension_scores: z.object({
-    financial: z.number(),
-    operation: z.number(),
+    financial: z.number().nullable(),
+    operation: z.number().nullable(),
     trading: z.number(),
     compliance: z.number(),
   }),
@@ -513,9 +521,13 @@ export function createInvestCommitteeServer(): McpServer {
     {
       title: "4-Dimension Risk Radar",
       description:
-        "執行階段5四維風險評分（財務/運營/資金交易/合規一票否決），支援偏好加權、CCC成長調整與自洽檢核。",
+        "執行階段5風險評分（支援個股與ETF模式、合規一票否決、資料覆蓋率與低覆蓋⚪防誤判）。",
       inputSchema: z.object({
         stock_code: z.string().min(1),
+        asset_type: z
+          .enum(["equity", "etf"])
+          .optional()
+          .describe("標的類型：equity（個股，預設）或 etf（ETF不套用公司負債率/CCC/大股東減持扣分）"),
         focus_dimension: z.enum(["financial", "operation", "trading", "compliance"]).optional(),
         is_financial_sector: z.boolean().optional().describe("銀行/保險/證券設為 true 以跳過負債率扣分"),
         debt_to_asset_ratio_pct: z.number().optional(),
