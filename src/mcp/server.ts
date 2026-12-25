@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { generateActionPlan } from "../domain/action-plan.js";
+import { runBatchWatchlistCheck } from "../domain/batch-watchlist.js";
 import { analyzeTwDayTrading } from "../domain/daytrading.js";
 import { evaluateFundamentals } from "../domain/fundamental.js";
 import { getCommitteeGuide } from "../domain/guides.js";
@@ -16,6 +17,7 @@ export const SERVER_INFO = {
 
 export const TOOL_NAMES = [
   "get_stock_snapshot",
+  "batch_watchlist_check",
   "calculate_technical_indicators",
   "evaluate_fundamentals",
   "evaluate_risk_radar",
@@ -434,6 +436,100 @@ const GuideOutputSchema = z.object({
   output_format_hint: z.string(),
 });
 
+const BatchWatchlistOutputSchema = z.object({
+  total_requested: z.number(),
+  succeeded: z.number(),
+  failed_or_ambiguous: z.number(),
+  lights_summary: z.object({
+    green: z.number(),
+    yellow: z.number(),
+    red: z.number(),
+    insufficient_data: z.number(),
+  }),
+  notable_alerts: z.array(z.string()),
+  items: z.array(
+    z.object({
+      input_symbol: z.string(),
+      stock_code: z.string(),
+      market: MarketEnum.nullable(),
+      asset_type: z.enum(["equity", "etf", "unknown"]),
+      role_note: z.string().nullable(),
+      status: z.enum(["ok", "ambiguous", "not_found"]),
+      company_name: z.string().nullable(),
+      currency: z.string().nullable(),
+      current_price: z.number().nullable(),
+      change_pct: z.number().nullable(),
+      latest_trading_date: z.string().nullable(),
+      valuation_and_revenue: z
+        .object({
+          pe: z.number().nullable(),
+          pb: z.number().nullable(),
+          dividend_yield_pct: z.number().nullable(),
+          revenue_yoy_pct: z.number().nullable(),
+          cum_revenue_yoy_pct: z.number().nullable(),
+          fcf_margin_pct: z.number().nullable(),
+          debt_to_asset_ratio_pct: z.number().nullable(),
+        })
+        .nullable(),
+      tw_institutional_digest: z
+        .object({
+          days_available: z.number(),
+          sum_5d_foreign_shares: z.number().nullable(),
+          sum_5d_trust_shares: z.number().nullable(),
+          total_streak_days: z.number(),
+          flow_signal: z.string(),
+        })
+        .nullable(),
+      technical_digest: z
+        .object({
+          daily_trend: z.string(),
+          weekly_trend: z.string(),
+          resonance: z.string(),
+          rsi: z.number().nullable(),
+          rsi_signal: z.string(),
+          macd_signal: z.union([z.string(), z.array(z.string())]),
+          kdj_j: z.number().nullable(),
+          kdj_signal: z.union([z.string(), z.array(z.string())]),
+          bias_20: z.number().nullable(),
+          atr: z.number().nullable(),
+          atr_pct: z.number().nullable(),
+          volume_ratio: z.number().nullable(),
+          volume_signal: z.string().nullable(),
+          nearest_support: z.number().nullable(),
+          nearest_resistance: z.number().nullable(),
+          has_unfilled_gaps: z.boolean(),
+        })
+        .nullable(),
+      risk_digest: z
+        .object({
+          total_score: z.number(),
+          neutral_filled_score: z.number(),
+          observed_score: z.number().nullable(),
+          risk_level: z.enum(["低風險", "中風險", "高風險", "資料不足"]),
+          light: z.enum(["🟢", "🟡", "🔴", "⚪"]),
+          data_coverage_pct: z.number(),
+          score_confidence: z.enum(["高", "中", "低（資料不足）"]),
+          veto_triggered: z.boolean(),
+          summary_line: z.string(),
+        })
+        .nullable(),
+      holding_check: z
+        .object({
+          cost_price: z.number(),
+          unrealized_pnl_pct: z.number().nullable(),
+          holding_status: z.enum(["續抱", "減碼觀察", "觸發重評", "未獲取"]),
+          trigger_notes: z.array(z.string()),
+        })
+        .nullable(),
+      key_flags: z.array(z.string()),
+      error_note: z.string().nullable(),
+    }),
+  ),
+  data_sources: z.array(z.string()),
+  disclaimer: z.string(),
+  fetch_time_utc: z.string(),
+});
+
 /**
  * Factory creating a fresh stateless McpServer instance per Streamable HTTP request.
  */
@@ -461,6 +557,40 @@ export function createInvestCommitteeServer(): McpServer {
     async ({ symbol, market, range }) => {
       const { snapshot } = await fetchStockSnapshot(symbol, market, range ?? "1y");
       return toToolResult(snapshot as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 2. batch_watchlist_check
+  server.registerTool(
+    "batch_watchlist_check",
+    {
+      title: "Batch Watchlist Health Check",
+      description:
+        "單次並行健檢最多 15 檔台/美/港/A股自選股：一次回傳行情、法人/SEC財報、技術摘要、風險燈號與持倉重評狀態。",
+      inputSchema: z.object({
+        items: z
+          .array(
+            z.object({
+              symbol: z.string().min(1).describe("股票代碼或簡稱（如 0050、2881、SCHG、BRK.B、PLTR）"),
+              market: MarketEnum.optional(),
+              asset_type: z.enum(["equity", "etf"]).optional().describe("可選覆蓋標的類型，省略自動識別"),
+              is_financial_sector: z.boolean().optional().describe("金控/金融股設為 true 避免負債率扣分"),
+              cost_price: z.number().positive().optional().describe("持倉成本價（可選，填寫即計算損益與重評狀態）"),
+              shares: z.number().positive().optional(),
+              role_note: z.string().optional().describe("策略角色備註（如 定投55%、獨立監控）"),
+            }),
+          )
+          .min(1)
+          .max(15)
+          .describe("自選股清單（1-15 檔）"),
+        range: z.enum(["3mo", "6mo", "1y"]).optional().describe("日K計算區間，預設 6mo"),
+      }),
+      outputSchema: BatchWatchlistOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ items, range }) => {
+      const result = await runBatchWatchlistCheck(items, range ?? "6mo");
+      return toToolResult(result as unknown as Record<string, unknown>);
     },
   );
 

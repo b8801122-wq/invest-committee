@@ -28,11 +28,12 @@ const GUIDES: Record<GuideTopic, Omit<CommitteeGuideResult, "topic">> = {
     rules: [
       "單股深度：依序執行 階段1(快照/行情) → 階段2(基本面) → 階段3(機構共識) → 階段4(技術指標) → 階段5(風險雷達) → 階段6(Bull/Bear對辯＋行動計畫)。",
       "單環節：僅執行使用者指定的階段並給精簡結論。",
-      "自選股健檢：逐檔檢查風險雷達與技術面重大變化，輸出燈號總表。",
+      "自選股健檢：優先使用 batch_watchlist_check 單次並行處理最多 15 檔，直接取得燈號總表、技術與籌碼摘要。",
       "台股當沖：命中「當沖/現沖/當沖劇本」時不進六階段，直接走 analyze_tw_daytrading。",
       "題材級選股（無具體代碼）不在本流程範圍，須先請使用者提供具體標的。",
     ],
     recommended_tools: [
+      "batch_watchlist_check",
       "get_stock_snapshot",
       "calculate_technical_indicators",
       "evaluate_fundamentals",

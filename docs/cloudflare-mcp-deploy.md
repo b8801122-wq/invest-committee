@@ -10,16 +10,17 @@ https://<worker-name>.<account>.workers.dev/mcp
 
 ---
 
-## 1. 提供的 MCP Tools（7 個核心工具）
+## 1. 提供的 MCP Tools（8 個核心工具）
 
 所有工具皆具備精簡描述、完整 Zod `inputSchema` 與 `outputSchema`，並同時回傳 `structuredContent` 與純文字 JSON：
 
 | 工具名稱 | 功能說明 |
 |---|---|
-| `get_stock_snapshot` | 自動市場路由（台/美/港/A股）並抓取 Yahoo Finance v8 與 TWSE OpenAPI 公開行情、估值、月營收、處置/注意股狀態 |
+| `get_stock_snapshot` | 自動市場路由（台/美/港/A股）並抓取 Yahoo Finance v8、TWSE OpenAPI（估值/月營收/處置/近5日三大法人 T86）與美股 SEC EDGAR XBRL 財報 |
+| `batch_watchlist_check` | 單次並行健檢最多 15 檔自選股（共用 TWSE/SEC 資料表降低 subrequest），一次回傳行情、法人/SEC 財報、技術摘要、風險燈號與持倉重評狀態 |
 | `calculate_technical_indicators` | 完整移植 `scripts/indicators.py`，實算 MA/EMA/MACD/RSI/BOLL/KDJ/ATR/多週期乖離率/支撐壓力/缺口/週線共振/5日振幅（可傳 `symbol` 自動抓日K或傳入自訂 `historical`） |
 | `evaluate_fundamentals` | 階段 2：5 年營收/淨利 CAGR、成長韌性判定、毛利率趨勢、淨利現金含量、研發強度、估值分位與標準三行小結 |
-| `evaluate_risk_radar` | 階段 5：四維風險雷達評分（財務/運營〔預收型＆非預收型＋CCC 成長調整〕/資金交易/合規一票否決）與自洽檢核 |
+| `evaluate_risk_radar` | 階段 5：四維風險雷達評分（支援個股與 ETF 模式、合規一票否決、資料覆蓋率與低覆蓋 `⚪` 防誤判）與自洽檢核 |
 | `generate_action_plan` | 階段 6：建議部位上限 % 與張數/股數換算、進場區間、`max(支撐×0.97, 進場−2×ATR)` 停損位、雙目標價與重評條件 |
 | `analyze_tw_daytrading` | 台股當沖專管線：當沖適性 Gate、決戰帶、`≤0.5×ATR` 日內停損、集中度警示（Gate 未過自動封鎖劇本） |
 | `get_committee_guide` | 按需查詢紅線黑名單、六階段流程口徑與報告模板（減少初始 Context Window 佔用） |
