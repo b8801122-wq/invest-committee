@@ -88,6 +88,54 @@ const SnapshotOutputSchema = z.object({
     })
     .nullable(),
   tw_compliance_and_daytrading: GateSchema.nullable(),
+  tw_institutional_flow: z
+    .object({
+      latest_date: z.string().nullable(),
+      days_available: z.number(),
+      daily_records: z.array(
+        z.object({
+          date: z.string(),
+          foreign_net_shares: z.number(),
+          trust_net_shares: z.number(),
+          dealer_net_shares: z.number(),
+          total_net_shares: z.number(),
+        }),
+      ),
+      sum_5d_foreign_shares: z.number().nullable(),
+      sum_5d_trust_shares: z.number().nullable(),
+      sum_5d_dealer_shares: z.number().nullable(),
+      sum_5d_total_shares: z.number().nullable(),
+      foreign_streak_days: z.number(),
+      trust_streak_days: z.number(),
+      total_streak_days: z.number(),
+      flow_signal: z.string(),
+      source: z.string(),
+    })
+    .nullable(),
+  us_sec_financials: z
+    .object({
+      status: z.enum(["ok", "not_found", "error"]),
+      cik: z.string().nullable(),
+      entity_name: z.string().nullable(),
+      latest_fiscal_year_end: z.string().nullable(),
+      latest_filing_date: z.string().nullable(),
+      annual_revenues_usd: z.array(z.number()),
+      annual_net_incomes_usd: z.array(z.number()),
+      quarterly_gross_margins_pct: z.array(z.number()),
+      latest_revenue_yoy_pct: z.number().nullable(),
+      latest_operating_cash_flow_usd: z.number().nullable(),
+      latest_free_cash_flow_usd: z.number().nullable(),
+      latest_net_income_usd: z.number().nullable(),
+      latest_rd_expense_usd: z.number().nullable(),
+      net_income_cash_ratio: z.number().nullable(),
+      fcf_margin_pct: z.number().nullable(),
+      operating_margin_pct: z.number().nullable(),
+      debt_to_asset_ratio_pct: z.number().nullable(),
+      deferred_revenue_ratio_pct: z.number().nullable(),
+      source: z.string(),
+      note: z.string().nullable(),
+    })
+    .nullable(),
   data_sources: z.array(z.string()),
   degraded_reasons: z.array(z.string()),
   missing_fields: z.array(z.string()),
@@ -401,7 +449,7 @@ export function createInvestCommitteeServer(): McpServer {
     {
       title: "Stock Snapshot & Market Routing",
       description:
-        "路由台/美/港/A股代碼並抓取公開即時行情、日K概況與台股估值/月營收/處置狀態；缺資料標示未獲取。",
+        "路由台/美/港/A股並抓即時行情、台股估值/月營收/處置/近5日三大法人，以及美股 SEC EDGAR 財報指標。",
       inputSchema: z.object({
         symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、NVDA、0700.HK、600519）"),
         market: MarketEnum.optional().describe("可選市場提示（TW/US/HK/CN），用於排除撞號"),

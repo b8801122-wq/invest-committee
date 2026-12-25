@@ -11,6 +11,8 @@
 import type { OhlcvBar } from "./indicators.js";
 import type { DayTradingGateStatus } from "./daytrading.js";
 import { routeSymbol, type MarketCode } from "./routing.js";
+import { fetchUsSecFinancials, type UsSecFinancialsResult } from "./sec-edgar.js";
+import { fetchTwseInstitutionalFlow, type TwInstitutionalFlowResult } from "./tw-institutional.js";
 
 const FETCH_TIMEOUT_MS = 8000;
 const USER_AGENT =
@@ -71,6 +73,8 @@ export interface StockSnapshotResult {
   tw_valuation: TwExtrasResult["valuation"] | null;
   tw_monthly_revenue: TwExtrasResult["monthly_revenue"] | null;
   tw_compliance_and_daytrading: DayTradingGateStatus | null;
+  tw_institutional_flow: TwInstitutionalFlowResult | null;
+  us_sec_financials: UsSecFinancialsResult | null;
   data_sources: string[];
   degraded_reasons: string[];
   missing_fields: string[];
@@ -431,6 +435,8 @@ export async function fetchStockSnapshot(
         tw_valuation: null,
         tw_monthly_revenue: null,
         tw_compliance_and_daytrading: null,
+        tw_institutional_flow: null,
+        us_sec_financials: null,
         data_sources: [],
         degraded_reasons: [routed.reason],
         missing_fields: ["all_market_data"],
@@ -468,6 +474,8 @@ export async function fetchStockSnapshot(
         tw_valuation: twExtras?.valuation ?? null,
         tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
         tw_compliance_and_daytrading: twExtras?.gate ?? null,
+        tw_institutional_flow: null,
+        us_sec_financials: null,
         data_sources: twExtras?.sources_used ?? [],
         degraded_reasons: [
           "Yahoo Finance 查無此代碼或連線失敗（依紅線不猜測替代標的，請確認代碼）",
@@ -482,11 +490,38 @@ export async function fetchStockSnapshot(
 
   const y = yahooRes.data;
   const assetTypeHint = inferAssetTypeHint(routed.market, routed.normalizedCode, y.instrument_type);
+
+  // Enrich with TWSE T86 5-day institutional flow (TW) or SEC EDGAR XBRL financials (US equity)
+  const [twInstFlow, usSecFin] = await Promise.all([
+    routed.market === "TW"
+      ? fetchTwseInstitutionalFlow(
+          routed.normalizedCode,
+          y.historical.slice(-5).map((b) => b.date),
+        )
+      : Promise.resolve(null),
+    routed.market === "US" && assetTypeHint !== "etf"
+      ? fetchUsSecFinancials(routed.normalizedCode)
+      : Promise.resolve(null),
+  ]);
+
   const sources = [y.data_source, ...(twExtras?.sources_used ?? [])];
+  if (twInstFlow && twInstFlow.days_available > 0) {
+    sources.push(twInstFlow.source);
+  }
+  if (usSecFin && usSecFin.status === "ok") {
+    sources.push(usSecFin.source);
+  }
+
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8 與 TWSE OpenAPI 公開源。",
+      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8、TWSE OpenAPI 與 TWSE T86 公開源。",
+    );
+  } else if (routed.market === "US") {
+    degradedReasons.push(
+      assetTypeHint === "etf"
+        ? "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8 公開源（ETF 不適用公司財報）。"
+        : "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8 與 SEC EDGAR XBRL 公開財報源。",
     );
   } else {
     degradedReasons.push(
@@ -499,7 +534,14 @@ export async function fetchStockSnapshot(
       ? (twExtras?.missing_fields ?? []).filter(
           (f) => !f.startsWith("tw_valuation") && !f.startsWith("tw_monthly_revenue"),
         )
-      : (twExtras?.missing_fields ?? []);
+      : [...(twExtras?.missing_fields ?? [])];
+
+  if (twInstFlow && twInstFlow.days_available === 0) {
+    missingFields.push("tw_institutional_flow(T86未獲取或屬上櫃股)");
+  }
+  if (usSecFin && usSecFin.status !== "ok") {
+    missingFields.push(`us_sec_financials(${usSecFin.note ?? "未獲取"})`);
+  }
 
   return {
     snapshot: {
@@ -522,6 +564,8 @@ export async function fetchStockSnapshot(
       tw_valuation: twExtras?.valuation ?? null,
       tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
       tw_compliance_and_daytrading: twExtras?.gate ?? null,
+      tw_institutional_flow: twInstFlow,
+      us_sec_financials: usSecFin,
       data_sources: sources,
       degraded_reasons: degradedReasons,
       missing_fields: missingFields,
