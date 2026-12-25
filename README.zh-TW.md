@@ -61,6 +61,17 @@ chmod +x install.sh
 
 手動安裝、Windows 支援、資料來源與省 token 設定，請見 [INSTALL.md](INSTALL.md)。
 
+## Cloudflare Workers 遠端 MCP Server（Streamable HTTP）
+
+本專案亦提供可部署至 Cloudflare Workers 的遠端 MCP Server（端點 `/mcp`，支援 Gemini 自訂連接器與 MCP Inspector）：
+
+```bash
+npm install
+npm run dev      # 本地啟動：http://localhost:8787/mcp
+npm run deploy   # 部署至 Cloudflare Workers
+```
+
+完整工具列表、MCP Inspector 測試、Workers Git 整合、GitHub Actions 與部署後 `curl` 驗證步驟，請見 [docs/cloudflare-mcp-deploy.md](docs/cloudflare-mcp-deploy.md)。
 
 ## 免責聲明
 

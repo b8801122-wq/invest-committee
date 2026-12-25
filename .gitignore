@@ -18,3 +18,12 @@ Thumbs.db
 # Editor
 .vscode/
 .idea/
+
+# Node / Cloudflare Workers
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+dist/
+

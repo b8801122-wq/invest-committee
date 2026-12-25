@@ -63,6 +63,17 @@ Requirements: Claude Code and Python 3. Taiwan market data requires Docker. Real
 
 For manual and Windows installation, data-source details, and token controls, see [INSTALL.en.md](INSTALL.en.md).
 
+## Cloudflare Workers Remote MCP Server (Streamable HTTP)
+
+This repository also ships a Cloudflare Workers remote MCP server exposing `/mcp` over Streamable HTTP (ready for Gemini custom connectors and MCP Inspector):
+
+```bash
+npm install
+npm run dev      # Local server: http://localhost:8787/mcp
+npm run deploy   # Deploy to Cloudflare Workers
+```
+
+See [docs/cloudflare-mcp-deploy.md](docs/cloudflare-mcp-deploy.md) for the full tool catalog, MCP Inspector setup, Workers Git / GitHub Actions deployment, and post-deploy `curl` verification steps.
 
 ## Disclaimer
 

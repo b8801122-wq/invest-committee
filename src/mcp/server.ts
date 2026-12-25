@@ -1,0 +1,714 @@
+import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { generateActionPlan } from "../domain/action-plan.js";
+import { analyzeTwDayTrading } from "../domain/daytrading.js";
+import { evaluateFundamentals } from "../domain/fundamental.js";
+import { getCommitteeGuide } from "../domain/guides.js";
+import { performTechnicalAnalysis } from "../domain/indicators.js";
+import { fetchStockSnapshot, fetchTwseExtras, fetchYahooHistory } from "../domain/market-data.js";
+import { evaluateRiskRadar } from "../domain/risk-radar.js";
+import { routeSymbol } from "../domain/routing.js";
+
+export const SERVER_INFO = {
+  name: "invest-committee-mcp",
+  version: "1.0.0",
+} as const;
+
+export const TOOL_NAMES = [
+  "get_stock_snapshot",
+  "calculate_technical_indicators",
+  "evaluate_fundamentals",
+  "evaluate_risk_radar",
+  "generate_action_plan",
+  "analyze_tw_daytrading",
+  "get_committee_guide",
+] as const;
+
+const MarketEnum = z.enum(["TW", "US", "HK", "CN"]);
+const RangeEnum = z.enum(["3mo", "6mo", "1y", "2y"]);
+
+const OhlcvBarSchema = z.object({
+  date: z.string().describe("YYYY-MM-DD"),
+  open: z.number(),
+  high: z.number(),
+  low: z.number(),
+  close: z.number(),
+  volume: z.number().min(0),
+});
+
+function toToolResult<T extends Record<string, unknown>>(output: T) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(output) }],
+    structuredContent: output,
+  };
+}
+
+// ---------- Output Schemas ----------
+
+const GateSchema = z.object({
+  is_eligible_day_trading: z.boolean().nullable(),
+  is_suspended_day_trading: z.boolean().nullable(),
+  is_disposal_stock: z.boolean().nullable(),
+  is_notice_stock: z.boolean().nullable(),
+  source_note: z.string(),
+});
+
+const SnapshotOutputSchema = z.object({
+  status: z.enum(["ok", "ambiguous", "not_found"]),
+  input_symbol: z.string(),
+  stock_code: z.string(),
+  market: MarketEnum.nullable(),
+  route_reason: z.string(),
+  company_name: z.string().nullable(),
+  currency: z.string().nullable(),
+  exchange: z.string().nullable(),
+  current_price: z.number().nullable(),
+  previous_close: z.number().nullable(),
+  change_pct: z.number().nullable(),
+  latest_trading_date: z.string().nullable(),
+  latest_volume: z.number().nullable(),
+  latest_turnover_estimate: z.number().nullable(),
+  historical_days_available: z.number(),
+  tw_valuation: z
+    .object({
+      pe: z.number().nullable(),
+      pb: z.number().nullable(),
+      dividend_yield_pct: z.number().nullable(),
+      source: z.string(),
+    })
+    .nullable(),
+  tw_monthly_revenue: z
+    .object({
+      ym: z.string().nullable(),
+      revenue_thousand_twd: z.number().nullable(),
+      yoy_pct: z.number().nullable(),
+      cum_yoy_pct: z.number().nullable(),
+      source: z.string(),
+    })
+    .nullable(),
+  tw_compliance_and_daytrading: GateSchema.nullable(),
+  data_sources: z.array(z.string()),
+  degraded_reasons: z.array(z.string()),
+  missing_fields: z.array(z.string()),
+  fetch_time_utc: z.string(),
+});
+
+const PriceLevelSchema = z.object({
+  price: z.number(),
+  method: z.enum(["前高前低", "fibonacci"]),
+  date: z.string().optional(),
+  ratio: z.number().optional(),
+  strength: z.enum(["強", "中", "弱"]),
+});
+
+const GapInfoSchema = z.object({
+  date: z.string(),
+  yesterday_date: z.string(),
+  yesterday_high: z.number().optional(),
+  today_low: z.number().optional(),
+  yesterday_low: z.number().optional(),
+  today_high: z.number().optional(),
+  gap_size: z.number(),
+  gap_pct: z.number(),
+  price_range: z.tuple([z.number(), z.number()]),
+  role: z.enum(["支撐位", "壓力位"]),
+  gap_type: z.enum(["普通缺口", "突破缺口", "持續缺口", "竭盡缺口"]),
+});
+
+const IndicatorsOutputSchema = z.object({
+  stock_code: z.string(),
+  market: z.string(),
+  current_price: z.number(),
+  analysis_time: z.string(),
+  data_source: z.string(),
+  data_days: z.number(),
+  technical_indicators: z.object({
+    ma: z.object({
+      ma5: z.number().nullable(),
+      ma10: z.number().nullable(),
+      ma20: z.number().nullable(),
+      ma60: z.number().nullable(),
+    }),
+    bias: z.record(z.string(), z.number().nullable()),
+    macd: z.object({
+      signal: z.union([z.string(), z.array(z.string())]),
+      description: z.string().optional(),
+      dif: z.number().optional(),
+      dea: z.number().optional(),
+      macd: z.number().optional(),
+    }),
+    rsi: z.object({
+      value: z.number().nullable(),
+      signal: z.string(),
+      description: z.string(),
+    }),
+    boll: z.object({
+      signal: z.union([z.string(), z.array(z.string())]),
+      description: z.string().optional(),
+      upper: z.number().optional(),
+      middle: z.number().optional(),
+      lower: z.number().optional(),
+      bandwidth: z.number().nullable().optional(),
+      percent_b: z.number().nullable().optional(),
+    }),
+    kdj: z.object({
+      signal: z.union([z.string(), z.array(z.string())]),
+      description: z.string().optional(),
+      k: z.number().optional(),
+      d: z.number().optional(),
+      j: z.number().optional(),
+    }),
+    atr: z.object({
+      atr: z.number().nullable(),
+      atr_pct: z.number().nullable(),
+    }),
+  }),
+  support_resistance: z.object({
+    support_levels: z.array(PriceLevelSchema),
+    resistance_levels: z.array(PriceLevelSchema),
+    recent_high: z.number().optional(),
+    recent_low: z.number().optional(),
+  }),
+  gap_analysis: z.object({
+    up_gaps: z.array(GapInfoSchema),
+    down_gaps: z.array(GapInfoSchema),
+    filled_up_gaps: z.array(GapInfoSchema),
+    filled_down_gaps: z.array(GapInfoSchema),
+    has_gaps: z.boolean(),
+    has_filled_gaps: z.boolean().optional(),
+    total_gaps_count: z.number().optional(),
+  }),
+  trend_analysis: z.object({
+    daily: z.object({
+      trend: z.string(),
+      description: z.string(),
+      strength: z.string().optional(),
+    }),
+    weekly: z.object({
+      trend: z.string(),
+      description: z.string(),
+      strength: z.string().optional(),
+    }),
+    resonance: z.object({
+      resonance: z.string(),
+      confidence: z.string(),
+      description: z.string(),
+    }),
+  }),
+  volume_analysis: z.object({
+    description: z.string(),
+    volume_ratio: z.number().optional(),
+    signal: z.string().optional(),
+    latest_volume: z.number().optional(),
+    amplitude_5_pct: z.number().nullable().optional(),
+  }),
+});
+
+const FundamentalOutputSchema = z.object({
+  stock_code: z.string(),
+  growth_resilience: z.object({
+    rating: z.enum(["持續穩定成長", "週期性爆發", "穩健成長", "階段性恢復", "成長停滯", "未獲取"]),
+    revenue_cagr_pct: z.number().nullable(),
+    revenue_positive_yoy_years: z.number().nullable(),
+    net_income_cagr_pct: z.number().nullable(),
+    net_income_cagr_note: z.string().nullable(),
+    net_income_positive_yoy_years: z.number().nullable(),
+    years_evaluated: z.number(),
+    short_history_note: z.string().nullable(),
+  }),
+  profitability_quality: z.object({
+    rating: z.enum(["健康", "觀察", "警戒", "未獲取"]),
+    gross_margin_trend: z.enum(["改善（連3季上升）", "警戒（連3季下滑）", "震盪持平", "未獲取"]),
+    cash_to_net_income_ratio: z.number().nullable(),
+    cash_quality_rating: z.enum(["健康", "觀察", "警戒", "未獲取"]),
+  }),
+  rd_intensity: z.object({
+    applicable: z.boolean(),
+    rd_to_revenue_pct: z.number().nullable(),
+    assessment: z.string(),
+  }),
+  valuation: z.object({
+    position: z.enum(["低位", "中位", "高位", "未獲取"]),
+    pe: z.number().nullable(),
+    pe_5y_percentile: z.number().nullable(),
+    peer_median_pe: z.number().nullable(),
+    peg: z.number().nullable(),
+    peg_assessment: z.string().nullable(),
+  }),
+  tw_monthly_revenue: z.object({
+    latest_yoy_pct: z.number().nullable(),
+    recent_3m_yoy_pct: z.number().nullable(),
+  }),
+  summary_lines: z.tuple([z.string(), z.string(), z.string()]),
+  missing_fields: z.array(z.string()),
+});
+
+const RiskRadarOutputSchema = z.object({
+  stock_code: z.string(),
+  total_score: z.number(),
+  risk_level: z.enum(["低風險", "中風險", "高風險"]),
+  light: z.enum(["🟢", "🟡", "🔴"]),
+  veto_triggered: z.boolean(),
+  operation_model_used: z.enum(["deferred_revenue", "non_deferred"]),
+  ccc_growth_adjusted: z.boolean(),
+  weights: z.object({
+    financial: z.number(),
+    operation: z.number(),
+    trading: z.number(),
+    compliance: z.number(),
+  }),
+  dimension_scores: z.object({
+    financial: z.number(),
+    operation: z.number(),
+    trading: z.number(),
+    compliance: z.number(),
+  }),
+  metric_breakdown: z.record(z.string(), z.object({ score: z.number(), note: z.string() })),
+  neutral_defaults_used: z.array(z.string()),
+  self_check: z.object({
+    passed: z.boolean(),
+    weighted_sum_raw: z.number(),
+    notes: z.array(z.string()),
+  }),
+  summary_line: z.string(),
+});
+
+const ActionPlanOutputSchema = z.object({
+  stock_code: z.string(),
+  market: MarketEnum,
+  conclusion: z.enum(["建倉", "等回檔", "觀望", "不建倉"]),
+  conclusion_reason: z.string(),
+  position_sizing: z.object({
+    profile_cap_pct: z.number(),
+    risk_factor: z.number(),
+    tolerance_factor: z.number(),
+    suggested_position_pct: z.number(),
+    capped_to_profile_limit: z.boolean(),
+    estimated_amount: z.number().nullable(),
+    estimated_shares: z.number().nullable(),
+    estimated_tw_lots: z.number().nullable(),
+    sizing_note: z.string(),
+  }),
+  entry_plan: z.object({
+    entry_low: z.number().nullable(),
+    entry_high: z.number().nullable(),
+    wait_for_pullback: z.boolean(),
+    trigger_price: z.number().nullable(),
+    tranche_rule: z.string(),
+  }),
+  stop_loss: z.object({
+    stop_price: z.number().nullable(),
+    loss_pct_from_entry: z.number().nullable(),
+    basis: z.string(),
+  }),
+  targets: z.object({
+    first_target_technical: z.number().nullable(),
+    second_target_consensus: z.number().nullable(),
+    note: z.string(),
+  }),
+  horizon_guidance: z.object({
+    horizon: z.enum(["short", "swing", "long"]),
+    bias_reference: z.string(),
+    valuation_weight: z.string(),
+  }),
+  reevaluation_triggers: z.array(z.string()),
+  disclaimer: z.string(),
+});
+
+const DayTradingOutputSchema = z.object({
+  stock_code: z.string(),
+  market: z.literal("TW"),
+  gate_status: z.enum(["passed", "blocked", "unknown"]),
+  gate_warning: z.string().nullable(),
+  suitability: z.enum(["可做", "觀望", "不可當沖"]),
+  suitability_reasons: z.array(z.string()),
+  volatility_liquidity: z.object({
+    current_price: z.number(),
+    atr: z.number().nullable(),
+    atr_pct: z.number().nullable(),
+    amplitude_5_pct: z.number().nullable(),
+    volume_ratio: z.number().nullable(),
+    daily_turnover_twd: z.number().nullable(),
+  }),
+  battlefield_zone: z.object({
+    low: z.number().nullable(),
+    high: z.number().nullable(),
+    basis: z.string(),
+  }),
+  intraday_risk: z.object({
+    max_stop_distance_twd: z.number().nullable(),
+    max_stop_distance_pct: z.number().nullable(),
+    recommended_daily_loss_cap_twd: z.number().nullable(),
+    concentration_warning: z.string().nullable(),
+  }),
+  playbook: z
+    .object({
+      bull_scenario: z.object({
+        trigger: z.string(),
+        target: z.string(),
+        intraday_stop_loss: z.string(),
+      }),
+      bear_scenario: z.object({
+        trigger: z.string(),
+        target: z.string(),
+        intraday_stop_loss: z.string(),
+      }),
+    })
+    .nullable(),
+  summary_lines: z.tuple([z.string(), z.string(), z.string()]),
+  capability_boundary: z.string(),
+  disclaimer: z.string(),
+});
+
+const GuideOutputSchema = z.object({
+  topic: z.enum([
+    "workflow",
+    "red_lines",
+    "fundamental",
+    "consensus",
+    "technical",
+    "risk",
+    "action",
+    "daytrading",
+    "report_template",
+  ]),
+  title: z.string(),
+  rules: z.array(z.string()),
+  recommended_tools: z.array(z.string()),
+  output_format_hint: z.string(),
+});
+
+/**
+ * Factory creating a fresh stateless McpServer instance per Streamable HTTP request.
+ */
+export function createInvestCommitteeServer(): McpServer {
+  const server = new McpServer({
+    name: SERVER_INFO.name,
+    version: SERVER_INFO.version,
+  });
+
+  // 1. get_stock_snapshot
+  server.registerTool(
+    "get_stock_snapshot",
+    {
+      title: "Stock Snapshot & Market Routing",
+      description:
+        "路由台/美/港/A股代碼並抓取公開即時行情、日K概況與台股估值/月營收/處置狀態；缺資料標示未獲取。",
+      inputSchema: z.object({
+        symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、NVDA、0700.HK、600519）"),
+        market: MarketEnum.optional().describe("可選市場提示（TW/US/HK/CN），用於排除撞號"),
+        range: RangeEnum.optional().describe("歷史日K區間，預設 1y"),
+      }),
+      outputSchema: SnapshotOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ symbol, market, range }) => {
+      const { snapshot } = await fetchStockSnapshot(symbol, market, range ?? "1y");
+      return toToolResult(snapshot as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 2. calculate_technical_indicators
+  server.registerTool(
+    "calculate_technical_indicators",
+    {
+      title: "Technical Indicators Engine",
+      description:
+        "實算 MA/MACD/RSI/BOLL/KDJ/ATR/乖離率/支撐壓力/缺口/週線共振與5日振幅；可傳 symbol 自動抓日K或自訂 historical。",
+      inputSchema: z.object({
+        symbol: z.string().min(1).describe("股票代碼（如 2330、NVDA）"),
+        market: MarketEnum.optional().describe("可選市場（TW/US/HK/CN）"),
+        range: RangeEnum.optional().describe("自動抓取日K區間，預設 1y（長線建議 2y）"),
+        current_price: z.number().positive().optional().describe("可選覆蓋現價；省略時取最後收盤價"),
+        historical: z
+          .array(OhlcvBarSchema)
+          .min(1)
+          .optional()
+          .describe("可選自訂 OHLCV 日線陣列；省略時由 Worker 自動抓取"),
+      }),
+      outputSchema: IndicatorsOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ symbol, market, range, current_price, historical }) => {
+      if (historical && historical.length > 0) {
+        const result = performTechnicalAnalysis({
+          stock_code: symbol,
+          market: market ?? "",
+          current_price,
+          data_source: "caller-provided historical OHLCV",
+          historical,
+        });
+        return toToolResult(result as unknown as Record<string, unknown>);
+      }
+
+      const routed = routeSymbol(symbol, market);
+      if (routed.status === "ambiguous" || !routed.market) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: routed.reason }],
+        };
+      }
+
+      const yahoo = await fetchYahooHistory(routed.yahooCandidates, range ?? "1y");
+      if (!yahoo.data) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `無法取得 ${symbol} 歷史 K 線：${yahoo.errors.join("; ")}`,
+            },
+          ],
+        };
+      }
+
+      const result = performTechnicalAnalysis({
+        stock_code: routed.normalizedCode,
+        market: routed.market,
+        current_price: current_price ?? yahoo.data.current_price ?? undefined,
+        data_source: yahoo.data.data_source,
+        fetch_time: yahoo.data.latest_date ?? undefined,
+        historical: yahoo.data.historical,
+      });
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 3. evaluate_fundamentals
+  server.registerTool(
+    "evaluate_fundamentals",
+    {
+      title: "Fundamental & Growth Quality Evaluator",
+      description:
+        "依投資委員會階段2口徑計算5年營收/淨利CAGR、成長韌性、獲利品質、研發強度與估值分位並輸出三行小結。",
+      inputSchema: z.object({
+        stock_code: z.string().min(1),
+        annual_revenues: z.array(z.number()).optional().describe("由舊到新年度營收陣列（建議5年）"),
+        annual_net_incomes: z.array(z.number()).optional().describe("由舊到新年度歸母淨利陣列"),
+        quarterly_gross_margins_pct: z.array(z.number()).optional().describe("由舊到新近4-8季毛利率(%)"),
+        operating_cash_flow: z.number().optional().describe("最近年度營業活動現金流淨額"),
+        latest_net_income: z.number().optional().describe("最近年度歸母淨利"),
+        rd_expense: z.number().optional().describe("最近年度研發費用"),
+        latest_revenue: z.number().optional().describe("最近年度營收"),
+        is_tech_stock: z.boolean().optional(),
+        pe: z.number().optional(),
+        pe_5y_percentile: z.number().min(0).max(100).optional().describe("現值PE在近5年分位(0-100)"),
+        peer_median_pe: z.number().optional(),
+        expected_eps_growth_pct: z.number().optional(),
+        latest_monthly_revenue_yoy_pct: z.number().optional(),
+        recent_3m_revenue_yoy_pct: z.number().optional(),
+      }),
+      outputSchema: FundamentalOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const result = evaluateFundamentals(args);
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 4. evaluate_risk_radar
+  server.registerTool(
+    "evaluate_risk_radar",
+    {
+      title: "4-Dimension Risk Radar",
+      description:
+        "執行階段5四維風險評分（財務/運營/資金交易/合規一票否決），支援偏好加權、CCC成長調整與自洽檢核。",
+      inputSchema: z.object({
+        stock_code: z.string().min(1),
+        focus_dimension: z.enum(["financial", "operation", "trading", "compliance"]).optional(),
+        is_financial_sector: z.boolean().optional().describe("銀行/保險/證券設為 true 以跳過負債率扣分"),
+        debt_to_asset_ratio_pct: z.number().optional(),
+        net_income_cash_ratio: z.number().optional(),
+        revenue_yoy_pct: z.number().optional(),
+        operation_model: z.enum(["deferred_revenue", "non_deferred"]).optional(),
+        deferred_revenue_ratio_pct: z.number().optional(),
+        fcf_margin_pct: z.number().optional(),
+        operating_margin_pct: z.number().optional(),
+        cash_conversion_cycle_days: z.number().optional(),
+        ccc_worsening: z.boolean().optional(),
+        major_shareholder_continuous_selling: z.boolean().optional(),
+        block_trade_discount_pct: z.number().optional(),
+        single_day_change_pct: z.number().optional().describe("單日漲跌幅(%)，下跌為負值如 -6.5"),
+        abnormal_move_trigger: z.enum(["none", "limit_down", "limit_up", "us_10pct_move"]).optional(),
+        tw_board_pledged_ratio_pct: z.number().optional().describe("台股董監質押比(%)"),
+        has_investigation_or_disposal_or_delisting: z
+          .boolean()
+          .optional()
+          .describe("近12月立案/處置股/下市審查（true觸發一票否決）"),
+      }),
+      outputSchema: RiskRadarOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const result = evaluateRiskRadar(args);
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 5. generate_action_plan
+  server.registerTool(
+    "generate_action_plan",
+    {
+      title: "Committee Action Plan Calculator",
+      description:
+        "依階段6確定性公式計算建議部位上限、張數/股數、進場區間、2×ATR停損位、雙目標價與重評觸發條件。",
+      inputSchema: z.object({
+        stock_code: z.string().min(1),
+        market: MarketEnum,
+        current_price: z.number().positive(),
+        risk_score: z.number().min(0).max(100),
+        compliance_veto: z.boolean().optional(),
+        max_single_position_pct: z.number().positive().max(100).optional().describe("單一部位上限%，預設 10"),
+        risk_tolerance: z.enum(["low", "medium", "high"]).optional().describe("風險承受度，預設 medium"),
+        total_capital: z.number().positive().optional().describe("總投資資金（當地幣別），填寫即換算金額與張數/股數"),
+        horizon: z.enum(["short", "swing", "long"]).optional().describe("週期：short/swing/long，預設 swing"),
+        nearest_strong_support: z.number().positive().optional(),
+        nearest_strong_resistance: z.number().positive().optional(),
+        atr: z.number().nonnegative().optional().describe("ATR 絕對值（取自 calculate_technical_indicators）"),
+        consensus_target_median: z.number().positive().optional(),
+      }),
+      outputSchema: ActionPlanOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const result = generateActionPlan(args);
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 6. analyze_tw_daytrading
+  server.registerTool(
+    "analyze_tw_daytrading",
+    {
+      title: "Taiwan Stock Day-Trading Analyzer",
+      description:
+        "台股專屬當沖評估：核對當沖適性Gate、計算技術決戰帶與 ≤0.5×ATR 日內停損；Gate未過時強制封鎖劇本。",
+      inputSchema: z.object({
+        symbol: z.string().min(1).describe("台股代碼或名稱（如 2330、6239、力成）"),
+        total_capital_twd: z.number().positive().optional(),
+        max_single_position_pct: z.number().positive().max(100).optional(),
+        existing_holding_value_twd: z.number().nonnegative().optional().describe("既有留倉市值(NTD)，用於檢查集中度"),
+        historical: z.array(OhlcvBarSchema).min(6).optional().describe("可選自訂日K；省略時自動抓近6個月"),
+        gate_override: z
+          .object({
+            is_eligible_day_trading: z.boolean().nullable(),
+            is_suspended_day_trading: z.boolean().nullable(),
+            is_disposal_stock: z.boolean().nullable(),
+            is_notice_stock: z.boolean().nullable(),
+            source_note: z.string().optional(),
+          })
+          .optional()
+          .describe("可選手動覆寫當沖 Gate 狀態（測試或外部資料用）"),
+      }),
+      outputSchema: DayTradingOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({
+      symbol,
+      total_capital_twd,
+      max_single_position_pct,
+      existing_holding_value_twd,
+      historical,
+      gate_override,
+    }) => {
+      const routed = routeSymbol(symbol, "TW");
+      if (routed.status === "ambiguous" || routed.market !== "TW") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: "當沖模式僅限台股標的，請提供有效台股代碼（如 2330、6239）。",
+            },
+          ],
+        };
+      }
+
+      let bars = historical;
+      let currentPrice: number | undefined;
+      let dataSource = "caller-provided historical OHLCV";
+      let latestDate: string | undefined;
+      let turnoverTwd: number | null = null;
+
+      if (!bars) {
+        const yahoo = await fetchYahooHistory(routed.yahooCandidates, "6mo");
+        if (!yahoo.data) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `無法取得台股 ${routed.normalizedCode} 日K資料：${yahoo.errors.join("; ")}`,
+              },
+            ],
+          };
+        }
+        bars = yahoo.data.historical;
+        currentPrice = yahoo.data.current_price ?? undefined;
+        dataSource = yahoo.data.data_source;
+        latestDate = yahoo.data.latest_date ?? undefined;
+        turnoverTwd = yahoo.data.latest_turnover_estimate;
+      }
+
+      const indicators = performTechnicalAnalysis({
+        stock_code: routed.normalizedCode,
+        market: "TW",
+        current_price: currentPrice,
+        data_source: dataSource,
+        fetch_time: latestDate,
+        historical: bars,
+      });
+
+      const gate = gate_override
+        ? {
+            ...gate_override,
+            source_note: gate_override.source_note ?? "caller-provided gate status",
+          }
+        : (await fetchTwseExtras(routed.normalizedCode)).gate;
+
+      const result = analyzeTwDayTrading({
+        stock_code: routed.normalizedCode,
+        indicators,
+        gate,
+        daily_turnover_twd: turnoverTwd,
+        total_capital_twd,
+        max_single_position_pct,
+        existing_holding_value_twd,
+      });
+
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 7. get_committee_guide
+  server.registerTool(
+    "get_committee_guide",
+    {
+      title: "Investment Committee Methodology Guide",
+      description:
+        "按需查詢投資委員會紅線黑名單、六階段口徑、台股當沖規則或報告標準結構，避免佔用初始 Context。",
+      inputSchema: z.object({
+        topic: z.enum([
+          "workflow",
+          "red_lines",
+          "fundamental",
+          "consensus",
+          "technical",
+          "risk",
+          "action",
+          "daytrading",
+          "report_template",
+        ]),
+      }),
+      outputSchema: GuideOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ topic }) => {
+      const result = getCommitteeGuide(topic);
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  return server;
+}

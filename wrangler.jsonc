@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "invest-committee-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-25",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    // Optional comma-separated extra browser origin hostnames (e.g. "gemini.google.com,aistudio.google.com")
+    // Origin-less MCP clients (Gemini server connectors, curl, CLI) and localhost/workers.dev work out of the box.
+    "ALLOWED_ORIGIN_HOSTNAMES": "gemini.google.com,aistudio.google.com"
+  }
+}
