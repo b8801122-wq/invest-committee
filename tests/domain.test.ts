@@ -188,6 +188,34 @@ describe("evaluateRiskRadar", () => {
     expect(usEtf.light).toBe("🟢");
     expect(usEtf.neutral_defaults_used).toEqual(["合規紅線（近12月立案/處置）"]);
   });
+
+  it("floors high-debt banks at 50 while preserving actual high score for low-debt financials like BRK.B", () => {
+    const bank = evaluateRiskRadar({
+      stock_code: "2881",
+      is_financial_sector: true,
+      debt_to_asset_ratio_pct: 89.5,
+      revenue_yoy_pct: 10,
+      single_day_change_pct: -0.8,
+      abnormal_move_trigger: "none",
+      has_investigation_or_disposal_or_delisting: false,
+    });
+    expect(bank.metric_breakdown.debt_to_asset_ratio?.score).toBe(50);
+
+    const brk = evaluateRiskRadar({
+      stock_code: "BRK.B",
+      is_financial_sector: true,
+      debt_to_asset_ratio_pct: 41.11,
+      net_income_cash_ratio: 0.69,
+      revenue_yoy_pct: 0.01,
+      fcf_margin_pct: 6.74,
+      single_day_change_pct: 0.41,
+      abnormal_move_trigger: "none",
+    });
+    expect(brk.metric_breakdown.debt_to_asset_ratio?.score).toBe(100);
+    expect(brk.dimension_scores.financial).toBe(65.5);
+    expect(brk.total_score).toBe(60.15);
+    expect(brk.light).toBe("🟡");
+  });
 });
 
 describe("generateActionPlan", () => {

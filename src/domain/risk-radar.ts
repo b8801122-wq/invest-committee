@@ -247,11 +247,32 @@ export function evaluateRiskRadar(input: RiskRadarInput): RiskRadarResult {
 
     let debtScore = 50;
     if (input.is_financial_sector) {
-      debtScore = 50;
-      neutralUsed.push("資產負債率（金融股跳過按中性50計）");
-      breakdown.debt_to_asset_ratio = { score: 50, note: "金融股負債率口徑不同，按中性50計" };
-      // Financial sector debt ratio is intentionally N/A, do not penalize coverage
-      finMetrics.push({ weight: 0.4, score: 50, provided: false });
+      const actualDebtScore =
+        input.debt_to_asset_ratio_pct != null
+          ? scoreDebtRatio(input.debt_to_asset_ratio_pct)
+          : null;
+      if (actualDebtScore != null && actualDebtScore > 50) {
+        applicableCount++;
+        providedCount++;
+        debtScore = actualDebtScore;
+        breakdown.debt_to_asset_ratio = {
+          score: debtScore,
+          note: `金融/控股但資產負債率僅 ${input.debt_to_asset_ratio_pct}%，保留實算得分 ${debtScore}（不以中性50拉低）`,
+        };
+        finMetrics.push({ weight: 0.4, score: debtScore, provided: true });
+      } else {
+        debtScore = 50;
+        neutralUsed.push("資產負債率（金融股跳過按中性50計）");
+        breakdown.debt_to_asset_ratio = {
+          score: 50,
+          note:
+            input.debt_to_asset_ratio_pct != null
+              ? `金融股負債率口徑不同（實值 ${input.debt_to_asset_ratio_pct}%），保底按中性50計`
+              : "金融股負債率口徑不同，按中性50計",
+        };
+        // Financial sector high-liability debt ratio is intentionally N/A, do not penalize coverage
+        finMetrics.push({ weight: 0.4, score: 50, provided: false });
+      }
     } else {
       applicableCount++;
       if (input.debt_to_asset_ratio_pct != null) {
