@@ -15,6 +15,7 @@ import { evaluateRiskRadar, type AssetType, type RiskRadarResult } from "./risk-
 import { routeSymbol, type MarketCode } from "./routing.js";
 import {
   extractSecFinancials,
+  fetchUsSecFilingsSignals,
   type SecCompanyFactsPayload,
   type UsSecFinancialsResult,
 } from "./sec-edgar.js";
@@ -413,11 +414,14 @@ export async function runBatchWatchlistCheck(
     Promise.all(
       [...usEquityCiks.entries()].map(async ([idx, cik]) => {
         try {
-          const facts = await fetchJsonEdgeCached<SecCompanyFactsPayload>(
-            `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`,
-            21600,
-          );
-          return { idx, result: extractSecFinancials(facts, cik) };
+          const [facts, filings] = await Promise.all([
+            fetchJsonEdgeCached<SecCompanyFactsPayload>(
+              `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`,
+              21600,
+            ),
+            fetchUsSecFilingsSignals(cik),
+          ]);
+          return { idx, result: extractSecFinancials(facts, cik, filings) };
         } catch {
           return { idx, result: null };
         }
@@ -533,6 +537,8 @@ export async function runBatchWatchlistCheck(
     let deferredRatio: number | null = null;
     let isDisposal: boolean | undefined;
     let isNotice = false;
+    let insiderContinuousSelling: boolean | undefined;
+    let secComplianceRedFlag: boolean | undefined;
 
     let twInstDigest: WatchlistCheckItemResult["tw_institutional_digest"] = null;
 
@@ -595,6 +601,12 @@ export async function runBatchWatchlistCheck(
         cashRatio = sec.net_income_cash_ratio;
         debtRatio = sec.debt_to_asset_ratio_pct;
         deferredRatio = sec.deferred_revenue_ratio_pct;
+        if (sec.filings_and_insider?.checked) {
+          insiderContinuousSelling = sec.filings_and_insider.frequent_insider_sale_signal;
+          if (sec.filings_and_insider.has_compliance_red_flag != null) {
+            secComplianceRedFlag = sec.filings_and_insider.has_compliance_red_flag;
+          }
+        }
       }
     }
 
@@ -609,9 +621,10 @@ export async function runBatchWatchlistCheck(
       fcf_margin_pct: fcfMargin ?? undefined,
       operating_margin_pct: opMargin ?? undefined,
       deferred_revenue_ratio_pct: deferredRatio ?? undefined,
+      major_shareholder_continuous_selling: insiderContinuousSelling,
       single_day_change_pct: y.change_pct ?? undefined,
       abnormal_move_trigger: detectAbnormalMove(route.market, y.change_pct),
-      has_investigation_or_disposal_or_delisting: isDisposal,
+      has_investigation_or_disposal_or_delisting: isDisposal ?? secComplianceRedFlag,
     });
 
     if (risk.light === "🟢") lightsSummary.green++;
@@ -622,6 +635,8 @@ export async function runBatchWatchlistCheck(
     // Key highlight flags
     const flags: string[] = [];
     if (isDisposal) flags.push("🔴 處置股");
+    if (secComplianceRedFlag) flags.push("🔴 SEC合規預警");
+    if (insiderContinuousSelling) flags.push("⚠️ 內部人頻繁申報售股(Form 144)");
     if (isNotice) flags.push("⚠️ 注意股");
     if (ind.trend_analysis.resonance.resonance === "多週期共振看多") flags.push("多頭共振");
     if (ind.trend_analysis.resonance.resonance === "多週期共振看空") flags.push("空頭共振");

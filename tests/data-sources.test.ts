@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { extractSecFinancials, type SecCompanyFactsPayload } from "../src/domain/sec-edgar.js";
+import {
+  extractSecFilingsSignals,
+  extractSecFinancials,
+  type SecCompanyFactsPayload,
+} from "../src/domain/sec-edgar.js";
 import {
   extractT86RowForCode,
   summarizeInstitutionalFlow,
@@ -173,5 +177,41 @@ describe("SEC EDGAR XBRL financials extractor", () => {
     expect(res.debt_to_asset_ratio_pct).toBeCloseTo(15.87, 2);
     expect(res.deferred_revenue_ratio_pct).toBeCloseTo(10.0, 1);
     expect(res.quarterly_gross_margins_pct).toEqual([80, 82]);
+  });
+
+  it("extracts Form 4/144 insider sales and 8-K/NT 10-K compliance red flags from SEC submissions", () => {
+    const cleanWithInsiderSales = extractSecFilingsSignals(
+      {
+        filings: {
+          recent: {
+            form: ["4", "144", "144", "144", "8-K"],
+            filingDate: ["2026-12-20", "2026-12-18", "2026-12-10", "2026-11-15", "2026-11-02"],
+            items: ["", "", "", "", "2.02,7.01"],
+          },
+        },
+      },
+      "2026-12-25",
+    );
+    expect(cleanWithInsiderSales.checked).toBe(true);
+    expect(cleanWithInsiderSales.form4_count_90d).toBe(1);
+    expect(cleanWithInsiderSales.form144_count_90d).toBe(3);
+    expect(cleanWithInsiderSales.frequent_insider_sale_signal).toBe(true);
+    expect(cleanWithInsiderSales.has_compliance_red_flag).toBe(false);
+
+    const redFlag = extractSecFilingsSignals(
+      {
+        filings: {
+          recent: {
+            form: ["NT 10-K", "8-K"],
+            filingDate: ["2026-10-01", "2026-09-15"],
+            items: ["", "4.02,5.02"],
+          },
+        },
+      },
+      "2026-12-25",
+    );
+    expect(redFlag.has_compliance_red_flag).toBe(true);
+    expect(redFlag.late_filing_notices_12m).toHaveLength(1);
+    expect(redFlag.risk_8k_events_12m[0]?.items).toEqual(["4.02", "5.02"]);
   });
 });

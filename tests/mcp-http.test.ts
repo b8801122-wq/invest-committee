@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { SlidingWindowRateLimiter } from "../src/domain/rate-limit.js";
 import { handleWorkerRequest } from "../src/index.js";
-import { TOOL_NAMES } from "../src/mcp/server.js";
+import { PROMPT_NAMES, TOOL_NAMES } from "../src/mcp/server.js";
 
 const mockCtx = {
   waitUntil: () => {},
@@ -203,6 +204,79 @@ describe("Cloudflare Worker Streamable HTTP MCP endpoint", () => {
     const structured = (json.result as { structuredContent: { rules: string[] } })
       .structuredContent;
     expect(structured.rules.length).toBe(6);
+  });
+
+  it("exposes rich serverInfo, prompts/list, and prompts/get", async () => {
+    const initRes = await postMcp({
+      jsonrpc: "2.0",
+      id: 41,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "vitest-client", version: "1.0.0" },
+      },
+    });
+    const initJson = await parseMcpResponse(initRes);
+    const serverInfo = (initJson.result as { serverInfo: Record<string, unknown> }).serverInfo;
+    expect(serverInfo.title).toContain("Invest Committee");
+    expect(serverInfo.websiteUrl).toContain("github.com");
+
+    const listPromptsRes = await postMcp({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "prompts/list",
+      params: {},
+    });
+    expect(listPromptsRes.status).toBe(200);
+    const promptsJson = await parseMcpResponse(listPromptsRes);
+    const prompts = (promptsJson.result as { prompts: Array<{ name: string }> }).prompts;
+    expect(prompts.map((p) => p.name)).toEqual([...PROMPT_NAMES]);
+
+    const getPromptRes = await postMcp({
+      jsonrpc: "2.0",
+      id: 43,
+      method: "prompts/get",
+      params: {
+        name: "deep_dive_stock",
+        arguments: { symbol: "2330", horizon: "long" },
+      },
+    });
+    expect(getPromptRes.status).toBe(200);
+    const promptDetail = await parseMcpResponse(getPromptRes);
+    const messages = (promptDetail.result as { messages: Array<{ content: { text: string } }> })
+      .messages;
+    expect(messages[0]?.content.text).toContain("2330");
+  });
+
+  it("enforces per-IP sliding-window rate limit with 429 and Retry-After header", async () => {
+    const testLimiter = new SlidingWindowRateLimiter(10);
+    const tightEnv = { ...mockEnv, RATE_LIMIT_RPM: "2" } as unknown as Partial<Env>;
+
+    const makeReq = (id: number) =>
+      new Request(`https://${TEST_HOST}/mcp`, {
+        method: "POST",
+        headers: {
+          Host: TEST_HOST,
+          "CF-Connecting-IP": "203.0.113.42",
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: {} }),
+      });
+
+    const r1 = await handleWorkerRequest(makeReq(1), tightEnv, mockCtx, testLimiter);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("X-RateLimit-Limit")).toBe("2");
+    expect(r1.headers.get("X-RateLimit-Remaining")).toBe("1");
+
+    const r2 = await handleWorkerRequest(makeReq(2), tightEnv, mockCtx, testLimiter);
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("X-RateLimit-Remaining")).toBe("0");
+
+    const r3 = await handleWorkerRequest(makeReq(3), tightEnv, mockCtx, testLimiter);
+    expect(r3.status).toBe(429);
+    expect(Number(r3.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
   });
 
   it("returns 404 JSON on unknown routes", async () => {

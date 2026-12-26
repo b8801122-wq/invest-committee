@@ -192,6 +192,12 @@ curl -sS -X POST "$BASE_URL/mcp" \
 
 ---
 
-## 6. 未來升級驗證（選用）
+## 6. 選用進階設定（配額、限流與驗證）
 
-目前依需求預設無驗證；若之後需要保護端點，只需在 `src/index.ts` 的 `/mcp` 分支前加入 Bearer Token 檢查（使用 `wrangler secret put MCP_API_TOKEN` 儲存密鑰並採定時安全比對），或以 `@cloudflare/workers-oauth-provider` 包覆即可，無需更動任何工具實作。
+- **FinMind 額度升級（選填）**：匿名使用每小時 300 次，若需提升至免費會員 600 次/hr，可透過 Wrangler Secret 設定：
+  ```bash
+  npx wrangler secret put FINMIND_TOKEN
+  ```
+- **公開端點限流（已內建）**：預設每 IP 每分鐘 `120` 次請求（可於 `wrangler.jsonc` 調整 `vars.RATE_LIMIT_RPM`，設 `"0"` 關閉）；超過回傳 HTTP `429` 與 `Retry-After` 標頭。若需跨全球節點嚴格限流，建議搭配 Cloudflare Dashboard 的 WAF Rate Limiting Rules。
+- **內建 MCP Prompts（4 組）**：`deep_dive_stock`、`watchlist_health_check`、`portfolio_rebalance_plan`、`tw_daytrade_playbook`，支援 Prompt 模板的客戶端可直接一鍵觸發標準流程。
+- **未來升級驗證（選用）**：目前依需求預設無驗證；若之後需要保護端點，只需在 `src/index.ts` 的 `/mcp` 分支前加入 Bearer Token 檢查（使用 `wrangler secret put MCP_API_TOKEN` 儲存密鑰並採定時安全比對），或以 `@cloudflare/workers-oauth-provider` 包覆即可，無需更動任何工具實作。

@@ -13,7 +13,11 @@ import { routeSymbol } from "../domain/routing.js";
 
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
-  version: "1.0.0",
+  title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
+  version: "1.1.0",
+  description:
+    "Multi-market institutional stock research MCP server: technical indicators, TWSE/FinMind/SEC EDGAR fundamentals & insider/compliance checks, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
+  websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
 
 export const TOOL_NAMES = [
@@ -26,6 +30,13 @@ export const TOOL_NAMES = [
   "generate_action_plan",
   "analyze_tw_daytrading",
   "get_committee_guide",
+] as const;
+
+export const PROMPT_NAMES = [
+  "deep_dive_stock",
+  "watchlist_health_check",
+  "portfolio_rebalance_plan",
+  "tw_daytrade_playbook",
 ] as const;
 
 const MarketEnum = z.enum(["TW", "US", "HK", "CN"]);
@@ -44,6 +55,44 @@ function toToolResult<T extends Record<string, unknown>>(output: T) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(output) }],
     structuredContent: output,
+  };
+}
+
+type ToolResultLike = {
+  content: Array<{ type: "text"; text: string }>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
+
+function withToolTelemetry<TArgs, TRes extends ToolResultLike>(
+  toolName: string,
+  fn: (args: TArgs) => Promise<TRes>,
+): (args: TArgs) => Promise<TRes> {
+  return async (args: TArgs) => {
+    const start = Date.now();
+    try {
+      const res = await fn(args);
+      console.log(
+        JSON.stringify({
+          event: "mcp_tool_call",
+          tool: toolName,
+          status: res.isError ? "tool_error" : "ok",
+          duration_ms: Date.now() - start,
+        }),
+      );
+      return res;
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "mcp_tool_call",
+          tool: toolName,
+          status: "exception",
+          duration_ms: Date.now() - start,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      throw error;
+    }
   };
 }
 
@@ -198,6 +247,27 @@ const SnapshotOutputSchema = z.object({
       operating_margin_pct: z.number().nullable(),
       debt_to_asset_ratio_pct: z.number().nullable(),
       deferred_revenue_ratio_pct: z.number().nullable(),
+      filings_and_insider: z
+        .object({
+          checked: z.boolean(),
+          form4_count_90d: z.number(),
+          form144_count_90d: z.number(),
+          latest_form4_date: z.string().nullable(),
+          latest_form144_date: z.string().nullable(),
+          frequent_insider_sale_signal: z.boolean(),
+          late_filing_notices_12m: z.array(z.string()),
+          risk_8k_events_12m: z.array(
+            z.object({
+              date: z.string(),
+              form: z.string(),
+              items: z.array(z.string()),
+              label: z.string(),
+            }),
+          ),
+          has_compliance_red_flag: z.boolean().nullable(),
+          summary: z.string(),
+        })
+        .nullable(),
       source: z.string(),
       note: z.string().nullable(),
     })
@@ -706,7 +776,10 @@ export interface ServerRuntimeOptions {
 export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}): McpServer {
   const server = new McpServer({
     name: SERVER_INFO.name,
+    title: SERVER_INFO.title,
     version: SERVER_INFO.version,
+    description: SERVER_INFO.description,
+    websiteUrl: SERVER_INFO.websiteUrl,
   });
 
   // 1. get_stock_snapshot
@@ -715,7 +788,7 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     {
       title: "Stock Snapshot & Market Routing",
       description:
-        "路由台/美/港/A股並抓行情、台股財報/5年PE分位/配息/融資券/上市櫃法人(FinMind)，以及美股SEC財報。",
+        "路由台/美/港/A股並抓行情、台股財報/5年PE分位/配息/融資券/上市櫃法人(FinMind)，以及美股SEC財報/內部人/合規。",
       inputSchema: z.object({
         symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、6488.TWO、NVDA、0700.HK）"),
         market: MarketEnum.optional().describe("可選市場提示（TW/US/HK/CN），用於排除撞號"),
@@ -724,12 +797,12 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: SnapshotOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ symbol, market, range }) => {
+    withToolTelemetry("get_stock_snapshot", async ({ symbol, market, range }) => {
       const { snapshot } = await fetchStockSnapshot(symbol, market, range ?? "1y", {
         finmindToken: options.finmindToken,
       });
       return toToolResult(snapshot as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
   // 2. batch_watchlist_check
@@ -738,7 +811,7 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     {
       title: "Batch Watchlist Health Check",
       description:
-        "單次並行健檢最多 15 檔台/美/港/A股自選股：一次回傳行情、法人/SEC財報、技術摘要、風險燈號與持倉重評狀態。",
+        "單次並行健檢最多 15 檔台/美/港/A股自選股：一次回傳行情、法人/SEC財報與內部人、技術摘要、風險燈號與持倉重評狀態。",
       inputSchema: z.object({
         items: z
           .array(
@@ -760,12 +833,12 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: BatchWatchlistOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ items, range }) => {
+    withToolTelemetry("batch_watchlist_check", async ({ items, range }) => {
       const result = await runBatchWatchlistCheck(items, range ?? "6mo", {
         finmindToken: options.finmindToken,
       });
       return toToolResult(result as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
   // 3. analyze_portfolio_allocation
@@ -810,13 +883,13 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: PortfolioAnalysisOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async (args) => {
+    withToolTelemetry("analyze_portfolio_allocation", async (args) => {
       const result = await analyzePortfolioAllocation(args);
       return toToolResult(result as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
-  // 2. calculate_technical_indicators
+  // 4. calculate_technical_indicators
   server.registerTool(
     "calculate_technical_indicators",
     {
@@ -837,52 +910,55 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: IndicatorsOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ symbol, market, range, current_price, historical }) => {
-      if (historical && historical.length > 0) {
+    withToolTelemetry(
+      "calculate_technical_indicators",
+      async ({ symbol, market, range, current_price, historical }) => {
+        if (historical && historical.length > 0) {
+          const result = performTechnicalAnalysis({
+            stock_code: symbol,
+            market: market ?? "",
+            current_price,
+            data_source: "caller-provided historical OHLCV",
+            historical,
+          });
+          return toToolResult(result as unknown as Record<string, unknown>);
+        }
+
+        const routed = routeSymbol(symbol, market);
+        if (routed.status === "ambiguous" || !routed.market) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: routed.reason }],
+          };
+        }
+
+        const yahoo = await fetchYahooHistory(routed.yahooCandidates, range ?? "1y");
+        if (!yahoo.data) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `無法取得 ${symbol} 歷史 K 線：${yahoo.errors.join("; ")}`,
+              },
+            ],
+          };
+        }
+
         const result = performTechnicalAnalysis({
-          stock_code: symbol,
-          market: market ?? "",
-          current_price,
-          data_source: "caller-provided historical OHLCV",
-          historical,
+          stock_code: routed.normalizedCode,
+          market: routed.market,
+          current_price: current_price ?? yahoo.data.current_price ?? undefined,
+          data_source: yahoo.data.data_source,
+          fetch_time: yahoo.data.latest_date ?? undefined,
+          historical: yahoo.data.historical,
         });
         return toToolResult(result as unknown as Record<string, unknown>);
-      }
-
-      const routed = routeSymbol(symbol, market);
-      if (routed.status === "ambiguous" || !routed.market) {
-        return {
-          isError: true,
-          content: [{ type: "text" as const, text: routed.reason }],
-        };
-      }
-
-      const yahoo = await fetchYahooHistory(routed.yahooCandidates, range ?? "1y");
-      if (!yahoo.data) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: `無法取得 ${symbol} 歷史 K 線：${yahoo.errors.join("; ")}`,
-            },
-          ],
-        };
-      }
-
-      const result = performTechnicalAnalysis({
-        stock_code: routed.normalizedCode,
-        market: routed.market,
-        current_price: current_price ?? yahoo.data.current_price ?? undefined,
-        data_source: yahoo.data.data_source,
-        fetch_time: yahoo.data.latest_date ?? undefined,
-        historical: yahoo.data.historical,
-      });
-      return toToolResult(result as unknown as Record<string, unknown>);
-    },
+      },
+    ),
   );
 
-  // 3. evaluate_fundamentals
+  // 5. evaluate_fundamentals
   server.registerTool(
     "evaluate_fundamentals",
     {
@@ -909,13 +985,13 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: FundamentalOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async (args) => {
+    withToolTelemetry("evaluate_fundamentals", async (args) => {
       const result = evaluateFundamentals(args);
       return toToolResult(result as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
-  // 4. evaluate_risk_radar
+  // 6. evaluate_risk_radar
   server.registerTool(
     "evaluate_risk_radar",
     {
@@ -952,13 +1028,13 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: RiskRadarOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async (args) => {
+    withToolTelemetry("evaluate_risk_radar", async (args) => {
       const result = evaluateRiskRadar(args);
       return toToolResult(result as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
-  // 5. generate_action_plan
+  // 7. generate_action_plan
   server.registerTool(
     "generate_action_plan",
     {
@@ -983,13 +1059,13 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: ActionPlanOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async (args) => {
+    withToolTelemetry("generate_action_plan", async (args) => {
       const result = generateActionPlan(args);
       return toToolResult(result as unknown as Record<string, unknown>);
-    },
+    }),
   );
 
-  // 6. analyze_tw_daytrading
+  // 8. analyze_tw_daytrading
   server.registerTool(
     "analyze_tw_daytrading",
     {
@@ -1016,84 +1092,87 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: DayTradingOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({
-      symbol,
-      total_capital_twd,
-      max_single_position_pct,
-      existing_holding_value_twd,
-      historical,
-      gate_override,
-    }) => {
-      const routed = routeSymbol(symbol, "TW");
-      if (routed.status === "ambiguous" || routed.market !== "TW") {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "當沖模式僅限台股標的，請提供有效台股代碼（如 2330、6239）。",
-            },
-          ],
-        };
-      }
-
-      let bars = historical;
-      let currentPrice: number | undefined;
-      let dataSource = "caller-provided historical OHLCV";
-      let latestDate: string | undefined;
-      let turnoverTwd: number | null = null;
-
-      if (!bars) {
-        const yahoo = await fetchYahooHistory(routed.yahooCandidates, "6mo");
-        if (!yahoo.data) {
+    withToolTelemetry(
+      "analyze_tw_daytrading",
+      async ({
+        symbol,
+        total_capital_twd,
+        max_single_position_pct,
+        existing_holding_value_twd,
+        historical,
+        gate_override,
+      }) => {
+        const routed = routeSymbol(symbol, "TW");
+        if (routed.status === "ambiguous" || routed.market !== "TW") {
           return {
             isError: true,
             content: [
               {
                 type: "text" as const,
-                text: `無法取得台股 ${routed.normalizedCode} 日K資料：${yahoo.errors.join("; ")}`,
+                text: "當沖模式僅限台股標的，請提供有效台股代碼（如 2330、6239）。",
               },
             ],
           };
         }
-        bars = yahoo.data.historical;
-        currentPrice = yahoo.data.current_price ?? undefined;
-        dataSource = yahoo.data.data_source;
-        latestDate = yahoo.data.latest_date ?? undefined;
-        turnoverTwd = yahoo.data.latest_turnover_estimate;
-      }
 
-      const indicators = performTechnicalAnalysis({
-        stock_code: routed.normalizedCode,
-        market: "TW",
-        current_price: currentPrice,
-        data_source: dataSource,
-        fetch_time: latestDate,
-        historical: bars,
-      });
+        let bars = historical;
+        let currentPrice: number | undefined;
+        let dataSource = "caller-provided historical OHLCV";
+        let latestDate: string | undefined;
+        let turnoverTwd: number | null = null;
 
-      const gate = gate_override
-        ? {
-            ...gate_override,
-            source_note: gate_override.source_note ?? "caller-provided gate status",
+        if (!bars) {
+          const yahoo = await fetchYahooHistory(routed.yahooCandidates, "6mo");
+          if (!yahoo.data) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text" as const,
+                  text: `無法取得台股 ${routed.normalizedCode} 日K資料：${yahoo.errors.join("; ")}`,
+                },
+              ],
+            };
           }
-        : (await fetchTwseExtras(routed.normalizedCode)).gate;
+          bars = yahoo.data.historical;
+          currentPrice = yahoo.data.current_price ?? undefined;
+          dataSource = yahoo.data.data_source;
+          latestDate = yahoo.data.latest_date ?? undefined;
+          turnoverTwd = yahoo.data.latest_turnover_estimate;
+        }
 
-      const result = analyzeTwDayTrading({
-        stock_code: routed.normalizedCode,
-        indicators,
-        gate,
-        daily_turnover_twd: turnoverTwd,
-        total_capital_twd,
-        max_single_position_pct,
-        existing_holding_value_twd,
-      });
+        const indicators = performTechnicalAnalysis({
+          stock_code: routed.normalizedCode,
+          market: "TW",
+          current_price: currentPrice,
+          data_source: dataSource,
+          fetch_time: latestDate,
+          historical: bars,
+        });
 
-      return toToolResult(result as unknown as Record<string, unknown>);
-    },
+        const gate = gate_override
+          ? {
+              ...gate_override,
+              source_note: gate_override.source_note ?? "caller-provided gate status",
+            }
+          : (await fetchTwseExtras(routed.normalizedCode)).gate;
+
+        const result = analyzeTwDayTrading({
+          stock_code: routed.normalizedCode,
+          indicators,
+          gate,
+          daily_turnover_twd: turnoverTwd,
+          total_capital_twd,
+          max_single_position_pct,
+          existing_holding_value_twd,
+        });
+
+        return toToolResult(result as unknown as Record<string, unknown>);
+      },
+    ),
   );
 
-  // 7. get_committee_guide
+  // 9. get_committee_guide
   server.registerTool(
     "get_committee_guide",
     {
@@ -1116,10 +1195,109 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
       outputSchema: GuideOutputSchema,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ topic }) => {
+    withToolTelemetry("get_committee_guide", async ({ topic }) => {
       const result = getCommitteeGuide(topic);
       return toToolResult(result as unknown as Record<string, unknown>);
+    }),
+  );
+
+  // ---------- Curated MCP Prompts ----------
+  server.registerPrompt(
+    "deep_dive_stock",
+    {
+      title: "單股深度投資委員會報告",
+      description: "啟動完整六階段個股研究（快照→基本面→技術指標→風險雷達→Bull/Bear對辯→行動計畫）。",
+      argsSchema: z.object({
+        symbol: z.string().describe("股票代碼或名稱（如 2330、NVDA、6488.TWO）"),
+        horizon: z.enum(["short", "swing", "long"]).optional().describe("投資週期（預設 swing）"),
+      }),
     },
+    ({ symbol, horizon }) => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: `請以繁體中文針對「${symbol}」（投資週期：${horizon ?? "swing"}）召開完整六階段投資委員會研究：
+1. 先呼叫 get_stock_snapshot 與 calculate_technical_indicators 取得公開行情、財報、法人／內部人與實算技術指標。
+2. 依取得之真實數據呼叫 evaluate_fundamentals、evaluate_risk_radar（注意 ETF 或金融股參數）與 generate_action_plan。
+3. 嚴格遵守紅線：所有數字須有來源、缺項標「未獲取」不編造，列出 Bull vs Bear 各 3 條具數據論點，並附上資料來源與免責聲明。`,
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "watchlist_health_check",
+    {
+      title: "自選股批次健檢",
+      description: "使用 batch_watchlist_check 單次並行健檢多檔台美股自選清單，輸出燈號總表與警訊。",
+      argsSchema: z.object({
+        symbols_csv: z.string().describe("以逗號分隔的標的清單（如 0050,2881,2890,SCHG,BRK.B,IAUM,PLTR）"),
+      }),
+    },
+    ({ symbols_csv }) => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: `請對以下自選股清單執行一次 batch_watchlist_check：${symbols_csv}。
+請依回傳結果整理繁體中文燈號總表（收盤、風險燈號與覆蓋率、RSI／多空共振、台股法人連續動向或美股 SEC 財報與內部人重點），標示需優先留意的標的並附資料來源與免責聲明。`,
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "portfolio_rebalance_plan",
+    {
+      title: "投資組合配置與定投再平衡",
+      description: "使用 analyze_portfolio_allocation 分析相關性矩陣、HRP 權重與只買不賣定投再平衡。",
+      argsSchema: z.object({
+        holdings_summary: z.string().describe("現有持股與目標權重描述（如 SCHG 6200目標55%, BRK.B 3000目標35%, IAUM 800目標10%）"),
+        new_cash: z.string().optional().describe("本期新投入定投資金（可選，如 1000）"),
+      }),
+    },
+    ({ holdings_summary, new_cash }) => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: `請解析以下持股配置並呼叫 analyze_portfolio_allocation：
+持股資訊：${holdings_summary}
+本期新投入資金：${new_cash ?? "未指定（請評估目前權重偏離與 HRP/ERC 建議）"}
+請輸出相關係數集中度診斷、夏普值／最大回撤／風險貢獻對照，以及具體再平衡行動表（有新資金時優先採「只買不賣」模式）。`,
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "tw_daytrade_playbook",
+    {
+      title: "台股當沖劇本評估",
+      description: "針對台股標的執行當沖適性 Gate、決戰帶與 ≤0.5×ATR 日內停損劇本。",
+      argsSchema: z.object({
+        symbol: z.string().describe("台股代碼或名稱（如 6239、2330、力成）"),
+      }),
+    },
+    ({ symbol }) => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text: `請針對台股「${symbol}」呼叫 analyze_tw_daytrading（並可視需要搭配 get_stock_snapshot 看近 5 日三大法人）。
+若當沖適性 Gate 未通過（處置股或不可當沖），嚴禁生成進出場劇本；若通過，請輸出決戰帶、≤0.5×ATR 日內停損、多空雙劇本，並必附日K-based 能力邊界聲明與當沖警語。`,
+          },
+        },
+      ],
+    }),
   );
 
   return server;

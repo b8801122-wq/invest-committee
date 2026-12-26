@@ -35,6 +35,39 @@ export interface SecCompanyFactsPayload {
   };
 }
 
+export interface SecSubmissionsPayload {
+  cik?: string;
+  name?: string;
+  filings?: {
+    recent?: {
+      form?: string[];
+      filingDate?: string[];
+      items?: string[];
+      primaryDocDescription?: string[];
+    };
+  };
+}
+
+export interface SecRisk8kEvent {
+  date: string;
+  form: string;
+  items: string[];
+  label: string;
+}
+
+export interface SecFilingsSignals {
+  checked: boolean;
+  form4_count_90d: number;
+  form144_count_90d: number;
+  latest_form4_date: string | null;
+  latest_form144_date: string | null;
+  frequent_insider_sale_signal: boolean;
+  late_filing_notices_12m: string[];
+  risk_8k_events_12m: SecRisk8kEvent[];
+  has_compliance_red_flag: boolean | null;
+  summary: string;
+}
+
 export interface UsSecFinancialsResult {
   status: "ok" | "not_found" | "error";
   cik: string | null;
@@ -54,6 +87,7 @@ export interface UsSecFinancialsResult {
   operating_margin_pct: number | null;
   debt_to_asset_ratio_pct: number | null;
   deferred_revenue_ratio_pct: number | null;
+  filings_and_insider: SecFilingsSignals | null;
   source: string;
   note: string | null;
 }
@@ -220,9 +254,166 @@ function extractLatestInstant(
   return best;
 }
 
+const SEVERE_8K_ITEMS: Record<string, string> = {
+  "1.03": "破產或接管（Item 1.03）",
+  "3.01": "下市或不符上市標準通知（Item 3.01）",
+  "4.02": "既有財報不可信賴/重編（Item 4.02）",
+};
+
+const WATCH_8K_ITEMS: Record<string, string> = {
+  "2.06": "重大資產減損（Item 2.06）",
+  "4.01": "更換簽證會計師（Item 4.01）",
+  "5.02": "董事或高階主管異動（Item 5.02）",
+};
+
+function subtractDaysIso(referenceIso: string, days: number): string {
+  const ms = Date.parse(`${referenceIso}T00:00:00Z`);
+  return new Date(ms - days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Pure parser for SEC EDGAR `submissions/CIK{10}.json` recent filings:
+ * - Form 4 (insider ownership) & Form 144 (proposed restricted insider sales) within 90 days
+ * - NT 10-K / NT 10-Q (late filings), Form 25 / 25-NSE (delisting), and 8-K risk items within 12 months
+ */
+export function extractSecFilingsSignals(
+  payload: SecSubmissionsPayload,
+  referenceDateIso = new Date().toISOString().slice(0, 10),
+): SecFilingsSignals {
+  const recent = payload.filings?.recent;
+  const forms = recent?.form ?? [];
+  const dates = recent?.filingDate ?? [];
+  const itemsList = recent?.items ?? [];
+
+  if (forms.length === 0 || dates.length === 0) {
+    return {
+      checked: false,
+      form4_count_90d: 0,
+      form144_count_90d: 0,
+      latest_form4_date: null,
+      latest_form144_date: null,
+      frequent_insider_sale_signal: false,
+      late_filing_notices_12m: [],
+      risk_8k_events_12m: [],
+      has_compliance_red_flag: null,
+      summary: "SEC submissions 無近期申報紀錄",
+    };
+  }
+
+  const cutoff90d = subtractDaysIso(referenceDateIso, 90);
+  const cutoff365d = subtractDaysIso(referenceDateIso, 365);
+
+  let form4Count90d = 0;
+  let form144Count90d = 0;
+  let latestForm4: string | null = null;
+  let latestForm144: string | null = null;
+  const lateFilings: string[] = [];
+  const risk8kEvents: SecRisk8kEvent[] = [];
+  let severeRedFlag = false;
+
+  const len = Math.min(forms.length, dates.length);
+  for (let i = 0; i < len; i++) {
+    const form = (forms[i] ?? "").trim().toUpperCase();
+    const date = (dates[i] ?? "").trim();
+    const rawItems = itemsList[i] ?? "";
+    if (!date) continue;
+
+    // 90-day insider tracking
+    if (date >= cutoff90d) {
+      if (form === "4" || form === "4/A") {
+        form4Count90d++;
+        if (!latestForm4 || date > latestForm4) latestForm4 = date;
+      } else if (form === "144" || form === "144/A") {
+        form144Count90d++;
+        if (!latestForm144 || date > latestForm144) latestForm144 = date;
+      }
+    }
+
+    // 12-month compliance & material risk event tracking
+    if (date >= cutoff365d) {
+      if (form === "NT 10-K" || form === "NT 10-Q" || form === "NT 20-F") {
+        lateFilings.push(`${date} ${form}`);
+        severeRedFlag = true;
+      } else if (form === "25" || form === "25-NSE") {
+        severeRedFlag = true;
+        risk8kEvents.push({
+          date,
+          form,
+          items: [],
+          label: "交易所下市申報（Form 25）",
+        });
+      } else if (form === "8-K" || form === "8-K/A") {
+        const parsedItems = rawItems
+          .split(/[,\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const matchedLabels: string[] = [];
+        const matchedCodes: string[] = [];
+        for (const code of parsedItems) {
+          if (SEVERE_8K_ITEMS[code]) {
+            severeRedFlag = true;
+            matchedCodes.push(code);
+            matchedLabels.push(SEVERE_8K_ITEMS[code]!);
+          } else if (WATCH_8K_ITEMS[code]) {
+            matchedCodes.push(code);
+            matchedLabels.push(WATCH_8K_ITEMS[code]!);
+          }
+        }
+        if (matchedCodes.length > 0) {
+          risk8kEvents.push({
+            date,
+            form,
+            items: matchedCodes,
+            label: matchedLabels.join("、"),
+          });
+        }
+      }
+    }
+  }
+
+  const frequentInsiderSale = form144Count90d >= 3;
+  const parts: string[] = [];
+  if (severeRedFlag) {
+    parts.push("🔴 近12月偵測到重大 SEC 合規事件（遲交財報／財報重編／下市或破產預警）");
+  } else {
+    parts.push("🟢 近12月無遲交財報、財報重編或下市預警");
+  }
+  if (frequentInsiderSale) {
+    parts.push(`近90日出現 ${form144Count90d} 筆 Form 144 內部人預告售股（${form4Count90d} 筆 Form 4）`);
+  } else {
+    parts.push(`近90日 Form 4 申報 ${form4Count90d} 筆、Form 144 預告售股 ${form144Count90d} 筆`);
+  }
+
+  return {
+    checked: true,
+    form4_count_90d: form4Count90d,
+    form144_count_90d: form144Count90d,
+    latest_form4_date: latestForm4,
+    latest_form144_date: latestForm144,
+    frequent_insider_sale_signal: frequentInsiderSale,
+    late_filing_notices_12m: lateFilings.slice(0, 5),
+    risk_8k_events_12m: risk8kEvents.slice(0, 8),
+    has_compliance_red_flag: severeRedFlag,
+    summary: parts.join("；"),
+  };
+}
+
+export async function fetchUsSecFilingsSignals(cikPadded: string): Promise<SecFilingsSignals | null> {
+  try {
+    const submissions = await fetchSecJsonCached<SecSubmissionsPayload>(
+      `https://data.sec.gov/submissions/CIK${cikPadded}.json`,
+      21600, // 6h edge cache
+    );
+    return extractSecFilingsSignals(submissions);
+  } catch {
+    return null;
+  }
+}
+
 export function extractSecFinancials(
   payload: SecCompanyFactsPayload,
   cikPadded: string,
+  filingsSignals: SecFilingsSignals | null = null,
 ): UsSecFinancialsResult {
   const usGaap = payload.facts?.["us-gaap"];
   if (!usGaap) {
@@ -245,6 +436,7 @@ export function extractSecFinancials(
       operating_margin_pct: null,
       debt_to_asset_ratio_pct: null,
       deferred_revenue_ratio_pct: null,
+      filings_and_insider: filingsSignals,
       source: `SEC EDGAR XBRL CIK${cikPadded}`,
       note: "此公司財報未採用 US-GAAP（可能為 IFRS 外國發行人 20-F）",
     };
@@ -355,7 +547,8 @@ export function extractSecFinancials(
     operating_margin_pct: opMargin,
     debt_to_asset_ratio_pct: debtToAsset,
     deferred_revenue_ratio_pct: deferredRatio,
-    source: `SEC EDGAR XBRL CIK${cikPadded} (10-K/10-Q)`,
+    filings_and_insider: filingsSignals,
+    source: `SEC EDGAR XBRL & Submissions CIK${cikPadded}`,
     note: null,
   };
 }
@@ -436,18 +629,22 @@ export async function fetchUsSecFinancials(symbol: string): Promise<UsSecFinanci
         operating_margin_pct: null,
         debt_to_asset_ratio_pct: null,
         deferred_revenue_ratio_pct: null,
+        filings_and_insider: null,
         source: "SEC EDGAR (未查得 CIK)",
         note: `SEC EDGAR 公開代碼表查無 ${secTicker}（可能為 ETF、ADR 或非美國申報主體）`,
       };
     }
 
     const cikPadded = String(match.cik_str).padStart(10, "0");
-    const facts = await fetchSecJsonCached<SecCompanyFactsPayload>(
-      `https://data.sec.gov/api/xbrl/companyfacts/CIK${cikPadded}.json`,
-      21600, // 6h edge cache
-    );
+    const [facts, filingsSignals] = await Promise.all([
+      fetchSecJsonCached<SecCompanyFactsPayload>(
+        `https://data.sec.gov/api/xbrl/companyfacts/CIK${cikPadded}.json`,
+        21600, // 6h edge cache
+      ),
+      fetchUsSecFilingsSignals(cikPadded),
+    ]);
 
-    return extractSecFinancials(facts, cikPadded);
+    return extractSecFinancials(facts, cikPadded, filingsSignals);
   } catch (err) {
     return {
       status: "error",
@@ -468,6 +665,7 @@ export async function fetchUsSecFinancials(symbol: string): Promise<UsSecFinanci
       operating_margin_pct: null,
       debt_to_asset_ratio_pct: null,
       deferred_revenue_ratio_pct: null,
+      filings_and_insider: null,
       source: "SEC EDGAR（抓取失敗）",
       note: err instanceof Error ? err.message : String(err),
     };

@@ -20,6 +20,8 @@
   "vars": {
     // Optional comma-separated extra browser origin hostnames (e.g. "gemini.google.com,aistudio.google.com")
     // Origin-less MCP clients (Gemini server connectors, curl, CLI) and localhost/workers.dev work out of the box.
-    "ALLOWED_ORIGIN_HOSTNAMES": "gemini.google.com,aistudio.google.com"
+    "ALLOWED_ORIGIN_HOSTNAMES": "gemini.google.com,aistudio.google.com",
+    // Per-IP requests per minute limit for the public /mcp endpoint (set "0" to disable)
+    "RATE_LIMIT_RPM": "120"
   }
 }
