@@ -30,8 +30,12 @@ function parseAllowedOriginHostnames(raw?: string, requestHostname?: string): st
   return [...new Set(hostnames)];
 }
 
-function buildMcpHandler(allowedOriginsRaw?: string, requestHostname?: string) {
-  return createMcpHandler(createInvestCommitteeServer, {
+function buildMcpHandler(
+  allowedOriginsRaw?: string,
+  requestHostname?: string,
+  finmindToken?: string,
+) {
+  return createMcpHandler(() => createInvestCommitteeServer({ finmindToken }), {
     route: "/mcp",
     corsOptions: {
       origin: "*",
@@ -86,7 +90,8 @@ export async function handleWorkerRequest(
     // Streamable HTTP MCP endpoint (/mcp)
     // Future auth middleware (Bearer token or OAuthResourceServer) can be attached directly here.
     if (url.pathname === "/mcp") {
-      const handler = buildMcpHandler(env.ALLOWED_ORIGIN_HOSTNAMES, url.hostname);
+      const finmindToken = (env as Record<string, string | undefined>).FINMIND_TOKEN;
+      const handler = buildMcpHandler(env.ALLOWED_ORIGIN_HOSTNAMES, url.hostname, finmindToken);
 
       const response = await handler(request, env, ctx);
       console.log(

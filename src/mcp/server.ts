@@ -116,6 +116,68 @@ const SnapshotOutputSchema = z.object({
       source: z.string(),
     })
     .nullable(),
+  tw_finmind_fundamentals: z
+    .object({
+      status: z.enum(["ok", "partial", "rate_limited", "error"]),
+      valuation_5y: z
+        .object({
+          latest_date: z.string().nullable(),
+          pe: z.number().nullable(),
+          pb: z.number().nullable(),
+          dividend_yield_pct: z.number().nullable(),
+          pe_5y_percentile: z.number().nullable(),
+          pe_5y_min: z.number().nullable(),
+          pe_5y_median: z.number().nullable(),
+          pe_5y_max: z.number().nullable(),
+          pe_samples_count: z.number(),
+        })
+        .nullable(),
+      financials: z
+        .object({
+          latest_fiscal_year: z.string().nullable(),
+          latest_bs_date: z.string().nullable(),
+          annual_revenues_twd: z.array(z.number()),
+          annual_net_incomes_twd: z.array(z.number()),
+          quarterly_gross_margins_pct: z.array(z.number()),
+          latest_revenue_yoy_pct: z.number().nullable(),
+          operating_margin_pct: z.number().nullable(),
+          debt_to_asset_ratio_pct: z.number().nullable(),
+          net_income_cash_ratio: z.number().nullable(),
+          fcf_margin_pct: z.number().nullable(),
+          latest_operating_cash_flow_twd: z.number().nullable(),
+          latest_free_cash_flow_twd: z.number().nullable(),
+        })
+        .nullable(),
+      dividends_5y: z
+        .object({
+          years_count: z.number(),
+          avg_cash_dividend: z.number().nullable(),
+          latest_cash_dividend: z.number().nullable(),
+          records: z.array(
+            z.object({
+              year: z.string(),
+              cash_dividend: z.number(),
+              stock_dividend: z.number(),
+              ex_dividend_date: z.string().nullable(),
+            }),
+          ),
+        })
+        .nullable(),
+      margin_trading: z
+        .object({
+          latest_date: z.string().nullable(),
+          margin_balance_lots: z.number().nullable(),
+          margin_5d_change_lots: z.number().nullable(),
+          margin_utilization_pct: z.number().nullable(),
+          short_balance_lots: z.number().nullable(),
+          short_5d_change_lots: z.number().nullable(),
+          signal: z.string(),
+        })
+        .nullable(),
+      source: z.string(),
+      note: z.string().nullable(),
+    })
+    .nullable(),
   us_sec_financials: z
     .object({
       status: z.enum(["ok", "not_found", "error"]),
@@ -634,10 +696,14 @@ const PortfolioAnalysisOutputSchema = z.object({
   fetch_time_utc: z.string(),
 });
 
+export interface ServerRuntimeOptions {
+  finmindToken?: string;
+}
+
 /**
  * Factory creating a fresh stateless McpServer instance per Streamable HTTP request.
  */
-export function createInvestCommitteeServer(): McpServer {
+export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}): McpServer {
   const server = new McpServer({
     name: SERVER_INFO.name,
     version: SERVER_INFO.version,
@@ -649,9 +715,9 @@ export function createInvestCommitteeServer(): McpServer {
     {
       title: "Stock Snapshot & Market Routing",
       description:
-        "路由台/美/港/A股並抓即時行情、台股估值/月營收/處置/近5日三大法人，以及美股 SEC EDGAR 財報指標。",
+        "路由台/美/港/A股並抓行情、台股財報/5年PE分位/配息/融資券/上市櫃法人(FinMind)，以及美股SEC財報。",
       inputSchema: z.object({
-        symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、NVDA、0700.HK、600519）"),
+        symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、6488.TWO、NVDA、0700.HK）"),
         market: MarketEnum.optional().describe("可選市場提示（TW/US/HK/CN），用於排除撞號"),
         range: RangeEnum.optional().describe("歷史日K區間，預設 1y"),
       }),
@@ -659,7 +725,9 @@ export function createInvestCommitteeServer(): McpServer {
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
     async ({ symbol, market, range }) => {
-      const { snapshot } = await fetchStockSnapshot(symbol, market, range ?? "1y");
+      const { snapshot } = await fetchStockSnapshot(symbol, market, range ?? "1y", {
+        finmindToken: options.finmindToken,
+      });
       return toToolResult(snapshot as unknown as Record<string, unknown>);
     },
   );
@@ -675,7 +743,7 @@ export function createInvestCommitteeServer(): McpServer {
         items: z
           .array(
             z.object({
-              symbol: z.string().min(1).describe("股票代碼或簡稱（如 0050、2881、SCHG、BRK.B、PLTR）"),
+              symbol: z.string().min(1).describe("股票代碼或簡稱（如 0050、2881、6488.TWO、SCHG、BRK.B、PLTR）"),
               market: MarketEnum.optional(),
               asset_type: z.enum(["equity", "etf"]).optional().describe("可選覆蓋標的類型，省略自動識別"),
               is_financial_sector: z.boolean().optional().describe("金控/金融股設為 true 避免負債率扣分"),
@@ -693,7 +761,9 @@ export function createInvestCommitteeServer(): McpServer {
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     },
     async ({ items, range }) => {
-      const result = await runBatchWatchlistCheck(items, range ?? "6mo");
+      const result = await runBatchWatchlistCheck(items, range ?? "6mo", {
+        finmindToken: options.finmindToken,
+      });
       return toToolResult(result as unknown as Record<string, unknown>);
     },
   );

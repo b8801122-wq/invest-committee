@@ -10,6 +10,7 @@
 
 import type { OhlcvBar } from "./indicators.js";
 import type { DayTradingGateStatus } from "./daytrading.js";
+import { fetchFinMindTwDeepData, type TwFinMindFundamentalsResult } from "./finmind.js";
 import { routeSymbol, type MarketCode } from "./routing.js";
 import { fetchUsSecFinancials, type UsSecFinancialsResult } from "./sec-edgar.js";
 import { fetchTwseInstitutionalFlow, type TwInstitutionalFlowResult } from "./tw-institutional.js";
@@ -74,6 +75,7 @@ export interface StockSnapshotResult {
   tw_monthly_revenue: TwExtrasResult["monthly_revenue"] | null;
   tw_compliance_and_daytrading: DayTradingGateStatus | null;
   tw_institutional_flow: TwInstitutionalFlowResult | null;
+  tw_finmind_fundamentals: TwFinMindFundamentalsResult | null;
   us_sec_financials: UsSecFinancialsResult | null;
   data_sources: string[];
   degraded_reasons: string[];
@@ -409,6 +411,7 @@ export async function fetchStockSnapshot(
   rawSymbol: string,
   marketHint?: MarketCode,
   range: "3mo" | "6mo" | "1y" | "2y" = "1y",
+  options?: { finmindToken?: string },
 ): Promise<{ snapshot: StockSnapshotResult; historical: OhlcvBar[] }> {
   const nowIso = new Date().toISOString();
   const routed = routeSymbol(rawSymbol, marketHint);
@@ -436,6 +439,7 @@ export async function fetchStockSnapshot(
         tw_monthly_revenue: null,
         tw_compliance_and_daytrading: null,
         tw_institutional_flow: null,
+        tw_finmind_fundamentals: null,
         us_sec_financials: null,
         data_sources: [],
         degraded_reasons: [routed.reason],
@@ -475,6 +479,7 @@ export async function fetchStockSnapshot(
         tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
         tw_compliance_and_daytrading: twExtras?.gate ?? null,
         tw_institutional_flow: null,
+        tw_finmind_fundamentals: null,
         us_sec_financials: null,
         data_sources: twExtras?.sources_used ?? [],
         degraded_reasons: [
@@ -491,8 +496,8 @@ export async function fetchStockSnapshot(
   const y = yahooRes.data;
   const assetTypeHint = inferAssetTypeHint(routed.market, routed.normalizedCode, y.instrument_type);
 
-  // Enrich with TWSE T86 5-day institutional flow (TW) or SEC EDGAR XBRL financials (US equity)
-  const [twInstFlow, usSecFin] = await Promise.all([
+  // Enrich with TWSE T86 + FinMind deep data (TW) or SEC EDGAR XBRL financials (US equity)
+  const [twInstRaw, usSecFin] = await Promise.all([
     routed.market === "TW"
       ? fetchTwseInstitutionalFlow(
           routed.normalizedCode,
@@ -504,9 +509,50 @@ export async function fetchStockSnapshot(
       : Promise.resolve(null),
   ]);
 
+  let twInstFlow = twInstRaw;
+  let twFinMind: TwFinMindFundamentalsResult | null = null;
+  let twValuation = twExtras?.valuation ?? null;
+
+  if (routed.market === "TW") {
+    const needInstFallback = !twInstFlow || twInstFlow.days_available === 0;
+    const fmRes = await fetchFinMindTwDeepData(routed.normalizedCode, {
+      isEtf: assetTypeHint === "etf",
+      includeInstitutionalFallback: needInstFallback,
+      token: options?.finmindToken,
+    });
+    twFinMind = fmRes.fundamentals;
+
+    // Backfill valuation from FinMind PER when TWSE BWIBBU_ALL had no entry (e.g. TPEx OTC .TWO)
+    if (
+      twValuation &&
+      twValuation.pe === null &&
+      twValuation.pb === null &&
+      twFinMind.valuation_5y
+    ) {
+      twValuation = {
+        pe: twFinMind.valuation_5y.pe,
+        pb: twFinMind.valuation_5y.pb,
+        dividend_yield_pct: twFinMind.valuation_5y.dividend_yield_pct,
+        source: "FinMind TaiwanStockPER（上櫃/歷史退回源）",
+      };
+    }
+
+    // Backfill 5-day institutional flow from FinMind when TWSE T86 had no entry (e.g. TPEx OTC .TWO)
+    if (
+      needInstFallback &&
+      fmRes.institutionalFallback &&
+      fmRes.institutionalFallback.days_available > 0
+    ) {
+      twInstFlow = fmRes.institutionalFallback;
+    }
+  }
+
   const sources = [y.data_source, ...(twExtras?.sources_used ?? [])];
-  if (twInstFlow && twInstFlow.days_available > 0) {
+  if (twInstFlow && twInstFlow.days_available > 0 && !sources.includes(twInstFlow.source)) {
     sources.push(twInstFlow.source);
+  }
+  if (twFinMind && (twFinMind.status === "ok" || twFinMind.status === "partial")) {
+    sources.push(twFinMind.source);
   }
   if (usSecFin && usSecFin.status === "ok") {
     sources.push(usSecFin.source);
@@ -515,7 +561,7 @@ export async function fetchStockSnapshot(
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8、TWSE OpenAPI 與 TWSE T86 公開源。",
+      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8、TWSE OpenAPI/T86 與 FinMind API v4 公開源。",
     );
   } else if (routed.market === "US") {
     degradedReasons.push(
@@ -529,15 +575,23 @@ export async function fetchStockSnapshot(
     );
   }
 
-  const missingFields =
+  let missingFields =
     assetTypeHint === "etf"
       ? (twExtras?.missing_fields ?? []).filter(
           (f) => !f.startsWith("tw_valuation") && !f.startsWith("tw_monthly_revenue"),
         )
       : [...(twExtras?.missing_fields ?? [])];
 
+  // Clear tw_valuation missing flag if FinMind successfully backfilled it (e.g. OTC .TWO)
+  if (twValuation && (twValuation.pe != null || twValuation.pb != null)) {
+    missingFields = missingFields.filter((f) => !f.startsWith("tw_valuation"));
+  }
+
   if (twInstFlow && twInstFlow.days_available === 0) {
-    missingFields.push("tw_institutional_flow(T86未獲取或屬上櫃股)");
+    missingFields.push("tw_institutional_flow(T86與FinMind皆未獲取)");
+  }
+  if (twFinMind && twFinMind.status === "rate_limited") {
+    missingFields.push("tw_finmind_fundamentals(FinMind達每小時限額)");
   }
   if (usSecFin && usSecFin.status !== "ok") {
     missingFields.push(`us_sec_financials(${usSecFin.note ?? "未獲取"})`);
@@ -561,10 +615,11 @@ export async function fetchStockSnapshot(
       latest_volume: y.latest_volume,
       latest_turnover_estimate: y.latest_turnover_estimate,
       historical_days_available: y.historical.length,
-      tw_valuation: twExtras?.valuation ?? null,
+      tw_valuation: twValuation,
       tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
       tw_compliance_and_daytrading: twExtras?.gate ?? null,
       tw_institutional_flow: twInstFlow,
+      tw_finmind_fundamentals: twFinMind,
       us_sec_financials: usSecFin,
       data_sources: sources,
       degraded_reasons: degradedReasons,

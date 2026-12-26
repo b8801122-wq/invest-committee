@@ -8,6 +8,7 @@
  * A 10-stock mixed TW+US watchlist uses ~20–22 subrequests total and executes concurrently.
  */
 
+import { fetchFinMindOtcFallback } from "./finmind.js";
 import { performTechnicalAnalysis } from "./indicators.js";
 import { fetchYahooHistory } from "./market-data.js";
 import { evaluateRiskRadar, type AssetType, type RiskRadarResult } from "./risk-radar.js";
@@ -325,6 +326,7 @@ async function fetchSharedTwTables(): Promise<SharedTwTables> {
 export async function runBatchWatchlistCheck(
   items: WatchlistItemInput[],
   range: "3mo" | "6mo" | "1y" = "6mo",
+  options?: { finmindToken?: string },
 ): Promise<BatchWatchlistResult> {
   const nowIso = new Date().toISOString();
   const sourcesSet = new Set<string>();
@@ -560,7 +562,23 @@ export async function runBatchWatchlistCheck(
         const row = extractT86RowForCode(payload, code, isoDate);
         if (row) dayRecs.push(row);
       }
-      const instSummary = summarizeInstitutionalFlow(dayRecs);
+      let instSummary = summarizeInstitutionalFlow(dayRecs);
+
+      // TPEx OTC (.TWO) fallback via FinMind when TWSE BWIBBU_ALL & T86 have no entry
+      if (instSummary.days_available === 0 && !bwRow) {
+        const otcFallback = await fetchFinMindOtcFallback(code, options?.finmindToken);
+        if (otcFallback.valuation) {
+          pe = otcFallback.valuation.pe;
+          pb = otcFallback.valuation.pb;
+          dividendYield = otcFallback.valuation.dividend_yield_pct;
+          sourcesSet.add("FinMind TaiwanStockPER (OTC)");
+        }
+        if (otcFallback.institutionalFlow.days_available > 0) {
+          instSummary = otcFallback.institutionalFlow;
+          sourcesSet.add("FinMind Institutional (OTC)");
+        }
+      }
+
       twInstDigest = {
         days_available: instSummary.days_available,
         sum_5d_foreign_shares: instSummary.sum_5d_foreign_shares,
