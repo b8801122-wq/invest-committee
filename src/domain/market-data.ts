@@ -14,26 +14,21 @@ import { fetchFinMindTwDeepData, type TwFinMindFundamentalsResult } from "./finm
 import { routeSymbol, type MarketCode } from "./routing.js";
 import { fetchUsSecFinancials, type UsSecFinancialsResult } from "./sec-edgar.js";
 import { fetchTwseInstitutionalFlow, type TwInstitutionalFlowResult } from "./tw-institutional.js";
+import {
+  fetchYahooChartResilient,
+  fetchYahooQuoteSummary,
+  fetchYahooSearchAndNews,
+  type YahooChartResult,
+  type YahooNewsHeadline,
+  type YahooQuoteSummaryResult,
+  type YahooSearchCandidate,
+} from "./yahoo-client.js";
+
+export type { YahooChartResult, YahooNewsHeadline, YahooQuoteSummaryResult, YahooSearchCandidate };
 
 const FETCH_TIMEOUT_MS = 8000;
 const USER_AGENT =
   "Mozilla/5.0 (compatible; invest-committee-mcp/1.0; +https://github.com/b8801122-wq/invest-committee)";
-
-export interface YahooChartResult {
-  yahoo_symbol: string;
-  instrument_type: string | null;
-  currency: string | null;
-  exchange_name: string | null;
-  short_name: string | null;
-  current_price: number | null;
-  previous_close: number | null;
-  change_pct: number | null;
-  latest_date: string | null;
-  latest_volume: number | null;
-  latest_turnover_estimate: number | null;
-  historical: OhlcvBar[];
-  data_source: string;
-}
 
 export interface TwExtrasResult {
   valuation: {
@@ -67,6 +62,8 @@ export interface StockSnapshotResult {
   current_price: number | null;
   previous_close: number | null;
   change_pct: number | null;
+  fifty_two_week_high: number | null;
+  fifty_two_week_low: number | null;
   latest_trading_date: string | null;
   latest_volume: number | null;
   latest_turnover_estimate: number | null;
@@ -77,14 +74,13 @@ export interface StockSnapshotResult {
   tw_institutional_flow: TwInstitutionalFlowResult | null;
   tw_finmind_fundamentals: TwFinMindFundamentalsResult | null;
   us_sec_financials: UsSecFinancialsResult | null;
+  yahoo_quote_summary: YahooQuoteSummaryResult | null;
+  recent_news: YahooNewsHeadline[];
+  suggested_candidates: YahooSearchCandidate[];
   data_sources: string[];
   degraded_reasons: string[];
   missing_fields: string[];
   fetch_time_utc: string;
-}
-
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
 function parseNumberOrNull(value: unknown): number | null {
@@ -112,132 +108,11 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = FETCH_TIMEOUT_MS
   return (await response.json()) as T;
 }
 
-interface RawYahooResponse {
-  chart?: {
-    result?: Array<{
-      meta?: {
-        symbol?: string;
-        instrumentType?: string;
-        currency?: string;
-        exchangeName?: string;
-        shortName?: string;
-        longName?: string;
-        regularMarketPrice?: number;
-        chartPreviousClose?: number;
-        previousClose?: number;
-      };
-      timestamp?: number[];
-      indicators?: {
-        quote?: Array<{
-          open?: Array<number | null>;
-          high?: Array<number | null>;
-          low?: Array<number | null>;
-          close?: Array<number | null>;
-          volume?: Array<number | null>;
-        }>;
-      };
-    }>;
-    error?: { code?: string; description?: string } | null;
-  };
-}
-
 export async function fetchYahooHistory(
   yahooCandidates: string[],
   range: "3mo" | "6mo" | "1y" | "2y" = "1y",
 ): Promise<{ data: YahooChartResult | null; errors: string[] }> {
-  const errors: string[] = [];
-
-  for (const candidate of yahooCandidates) {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(candidate)}?range=${range}&interval=1d`;
-    try {
-      const json = await fetchJsonWithTimeout<RawYahooResponse>(url);
-      const result = json.chart?.result?.[0];
-      if (!result) {
-        errors.push(`${candidate}: Yahoo Finance 無此標的資料`);
-        continue;
-      }
-
-      const timestamps = result.timestamp ?? [];
-      const quote = result.indicators?.quote?.[0];
-      const opens = quote?.open ?? [];
-      const highs = quote?.high ?? [];
-      const lows = quote?.low ?? [];
-      const closes = quote?.close ?? [];
-      const volumes = quote?.volume ?? [];
-
-      const historical: OhlcvBar[] = [];
-      for (let i = 0; i < timestamps.length; i++) {
-        const ts = timestamps[i];
-        const o = opens[i];
-        const h = highs[i];
-        const l = lows[i];
-        const c = closes[i];
-        const v = volumes[i];
-        if (ts == null || o == null || h == null || l == null || c == null) continue;
-        const dateStr = new Date(ts * 1000).toISOString().slice(0, 10);
-        historical.push({
-          date: dateStr,
-          open: round2(o),
-          high: round2(h),
-          low: round2(l),
-          close: round2(c),
-          volume: v != null && Number.isFinite(v) ? Math.round(v) : 0,
-        });
-      }
-
-      // Deduplicate by date (keep latest entry for a trading day)
-      const byDate = new Map<string, OhlcvBar>();
-      for (const bar of historical) {
-        byDate.set(bar.date, bar);
-      }
-      const deduped = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-      if (deduped.length === 0) {
-        errors.push(`${candidate}: Yahoo Finance 回傳 K 線筆數為 0`);
-        continue;
-      }
-
-      const latestBar = deduped[deduped.length - 1]!;
-      const prevBar = deduped.length >= 2 ? deduped[deduped.length - 2] : undefined;
-      const meta = result.meta ?? {};
-      const currentPrice =
-        parseNumberOrNull(meta.regularMarketPrice) ?? latestBar.close;
-      const prevClose =
-        prevBar?.close ??
-        parseNumberOrNull(meta.previousClose) ??
-        parseNumberOrNull(meta.chartPreviousClose);
-      const changePct =
-        currentPrice != null && prevClose != null && prevClose > 0
-          ? round2(((currentPrice - prevClose) / prevClose) * 100)
-          : null;
-      const turnoverEst =
-        currentPrice != null && latestBar.volume > 0
-          ? Math.round(currentPrice * latestBar.volume)
-          : null;
-
-      return {
-        data: {
-          yahoo_symbol: meta.symbol ?? candidate,
-          instrument_type: meta.instrumentType ?? null,
-          currency: meta.currency ?? null,
-          exchange_name: meta.exchangeName ?? null,
-          short_name: meta.shortName ?? meta.longName ?? null,
-          current_price: currentPrice != null ? round2(currentPrice) : null,
-          previous_close: prevClose != null ? round2(prevClose) : null,
-          change_pct: changePct,
-          latest_date: latestBar.date,
-          latest_volume: latestBar.volume,
-          latest_turnover_estimate: turnoverEst,
-          historical: deduped,
-          data_source: `Yahoo Finance v8 (${meta.symbol ?? candidate})`,
-        },
-        errors,
-      };
-    } catch (err) {
-      errors.push(`${candidate}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  return { data: null, errors };
+  return fetchYahooChartResilient(yahooCandidates, range);
 }
 
 type GenericRecord = Record<string, unknown>;
@@ -417,6 +292,11 @@ export async function fetchStockSnapshot(
   const routed = routeSymbol(rawSymbol, marketHint);
 
   if (routed.status === "ambiguous" || !routed.market) {
+    const searchRes = await fetchYahooSearchAndNews(rawSymbol, {
+      quotesCount: 5,
+      newsCount: 0,
+    }).catch(() => ({ candidates: [], news: [] }));
+
     return {
       snapshot: {
         status: "ambiguous",
@@ -431,6 +311,8 @@ export async function fetchStockSnapshot(
         current_price: null,
         previous_close: null,
         change_pct: null,
+        fifty_two_week_high: null,
+        fifty_two_week_low: null,
         latest_trading_date: null,
         latest_volume: null,
         latest_turnover_estimate: null,
@@ -441,7 +323,10 @@ export async function fetchStockSnapshot(
         tw_institutional_flow: null,
         tw_finmind_fundamentals: null,
         us_sec_financials: null,
-        data_sources: [],
+        yahoo_quote_summary: null,
+        recent_news: [],
+        suggested_candidates: searchRes.candidates,
+        data_sources: searchRes.candidates.length > 0 ? ["Yahoo Finance v1 Search"] : [],
         degraded_reasons: [routed.reason],
         missing_fields: ["all_market_data"],
         fetch_time_utc: nowIso,
@@ -457,6 +342,14 @@ export async function fetchStockSnapshot(
   const [yahooRes, twExtras] = await Promise.all([yahooPromise, twPromise]);
 
   if (!yahooRes.data) {
+    const searchRes = await fetchYahooSearchAndNews(rawSymbol, {
+      quotesCount: 5,
+      newsCount: 0,
+    }).catch(() => ({ candidates: [], news: [] }));
+
+    const notFoundSources = [...(twExtras?.sources_used ?? [])];
+    if (searchRes.candidates.length > 0) notFoundSources.push("Yahoo Finance v1 Search");
+
     return {
       snapshot: {
         status: "not_found",
@@ -471,6 +364,8 @@ export async function fetchStockSnapshot(
         current_price: null,
         previous_close: null,
         change_pct: null,
+        fifty_two_week_high: null,
+        fifty_two_week_low: null,
         latest_trading_date: null,
         latest_volume: null,
         latest_turnover_estimate: null,
@@ -481,9 +376,12 @@ export async function fetchStockSnapshot(
         tw_institutional_flow: null,
         tw_finmind_fundamentals: null,
         us_sec_financials: null,
-        data_sources: twExtras?.sources_used ?? [],
+        yahoo_quote_summary: null,
+        recent_news: [],
+        suggested_candidates: searchRes.candidates,
+        data_sources: notFoundSources,
         degraded_reasons: [
-          "Yahoo Finance 查無此代碼或連線失敗（依紅線不猜測替代標的，請確認代碼）",
+          "Yahoo Finance 查無此代碼或連線失敗（依紅線不猜測替代標的，請參考 suggested_candidates 確認代碼）",
           ...yahooRes.errors,
         ],
         missing_fields: ["price", "historical_ohlcv", ...(twExtras?.missing_fields ?? [])],
@@ -496,8 +394,8 @@ export async function fetchStockSnapshot(
   const y = yahooRes.data;
   const assetTypeHint = inferAssetTypeHint(routed.market, routed.normalizedCode, y.instrument_type);
 
-  // Enrich with TWSE T86 + FinMind deep data (TW) or SEC EDGAR XBRL financials (US equity)
-  const [twInstRaw, usSecFin] = await Promise.all([
+  // Enrich in parallel: TWSE T86 / SEC EDGAR / Yahoo v10 quoteSummary (consensus, events, ETF) / recent news
+  const [twInstRaw, usSecFin, yahooSummary, yahooNewsRes] = await Promise.all([
     routed.market === "TW"
       ? fetchTwseInstitutionalFlow(
           routed.normalizedCode,
@@ -507,6 +405,11 @@ export async function fetchStockSnapshot(
     routed.market === "US" && assetTypeHint !== "etf"
       ? fetchUsSecFinancials(routed.normalizedCode)
       : Promise.resolve(null),
+    fetchYahooQuoteSummary(y.yahoo_symbol, y.current_price).catch(() => null),
+    fetchYahooSearchAndNews(y.yahoo_symbol, { quotesCount: 0, newsCount: 3 }).catch(() => ({
+      candidates: [],
+      news: [],
+    })),
   ]);
 
   let twInstFlow = twInstRaw;
@@ -557,21 +460,27 @@ export async function fetchStockSnapshot(
   if (usSecFin && usSecFin.status === "ok") {
     sources.push(usSecFin.source);
   }
+  if (yahooSummary) {
+    sources.push(yahooSummary.source);
+  }
+  if (yahooNewsRes.news.length > 0) {
+    sources.push("Yahoo Finance v1 News");
+  }
 
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8、TWSE OpenAPI/T86 與 FinMind API v4 公開源。",
+      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8/v10、TWSE OpenAPI/T86 與 FinMind API v4 公開源。",
     );
   } else if (routed.market === "US") {
     degradedReasons.push(
       assetTypeHint === "etf"
-        ? "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8 公開源（ETF 不適用公司財報）。"
-        : "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8 與 SEC EDGAR XBRL 公開財報源。",
+        ? "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8/v10 公開源（含 ETF 費用率與成分股，ETF 不適用公司財報）。"
+        : "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8/v10（含華爾街共識與財報日）與 SEC EDGAR XBRL/Form 4 公開源。",
     );
   } else {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8 免費公開行情源。",
+      "遠端 Cloudflare Worker 未連線 Futu OpenD，改用 Yahoo Finance v8/v10 免費公開行情源。",
     );
   }
 
@@ -596,6 +505,9 @@ export async function fetchStockSnapshot(
   if (usSecFin && usSecFin.status !== "ok") {
     missingFields.push(`us_sec_financials(${usSecFin.note ?? "未獲取"})`);
   }
+  if (!yahooSummary) {
+    missingFields.push("yahoo_quote_summary(共識與事件暫未取得)");
+  }
 
   return {
     snapshot: {
@@ -611,6 +523,8 @@ export async function fetchStockSnapshot(
       current_price: y.current_price,
       previous_close: y.previous_close,
       change_pct: y.change_pct,
+      fifty_two_week_high: y.fifty_two_week_high,
+      fifty_two_week_low: y.fifty_two_week_low,
       latest_trading_date: y.latest_date,
       latest_volume: y.latest_volume,
       latest_turnover_estimate: y.latest_turnover_estimate,
@@ -621,6 +535,9 @@ export async function fetchStockSnapshot(
       tw_institutional_flow: twInstFlow,
       tw_finmind_fundamentals: twFinMind,
       us_sec_financials: usSecFin,
+      yahoo_quote_summary: yahooSummary,
+      recent_news: yahooNewsRes.news,
+      suggested_candidates: [],
       data_sources: sources,
       degraded_reasons: degradedReasons,
       missing_fields: missingFields,

@@ -25,10 +25,12 @@ import {
   type RawT86Response,
   type TwInstitutionalDayRecord,
 } from "./tw-institutional.js";
+import { fetchYahooQuoteSummary, type YahooQuoteSummaryResult } from "./yahoo-client.js";
 
 const FETCH_TIMEOUT_MS = 7000;
 const USER_AGENT = "invest-committee-mcp/1.0 (contact@invest-committee.dev)";
 const MANDATORY_DISCLAIMER = "僅供研究參考，非投資建議，下單與盈虧自負。";
+const MAX_BATCH_QUOTE_SUMMARIES = 12;
 
 export interface WatchlistItemInput {
   symbol: string;
@@ -54,12 +56,28 @@ export interface WatchlistCheckItemResult {
   latest_trading_date: string | null;
   valuation_and_revenue: {
     pe: number | null;
+    forward_pe: number | null;
     pb: number | null;
     dividend_yield_pct: number | null;
+    beta: number | null;
     revenue_yoy_pct: number | null;
     cum_revenue_yoy_pct: number | null;
     fcf_margin_pct: number | null;
     debt_to_asset_ratio_pct: number | null;
+  } | null;
+  consensus_and_events: {
+    recommendation_key: string | null;
+    analyst_count: number | null;
+    target_mean: number | null;
+    upside_to_mean_pct: number | null;
+    next_earnings_date: string | null;
+    days_to_earnings: number | null;
+    is_earnings_imminent: boolean;
+  } | null;
+  etf_digest: {
+    category: string | null;
+    expense_ratio_pct: number | null;
+    top_3_holdings: Array<{ symbol: string; weight_pct: number }>;
   } | null;
   tw_institutional_digest: {
     days_available: number;
@@ -397,8 +415,26 @@ export async function runBatchWatchlistCheck(
     }
   });
 
-  // Fetch shared T86 dates & US equity SEC facts in parallel
-  const [t86Payloads, secFactsEntries] = await Promise.all([
+  // Select up to MAX_BATCH_QUOTE_SUMMARIES symbols for Yahoo v10 quoteSummary
+  // (prioritize non-TW stocks & ETFs first to stay safely inside Workers 50-subrequest budget)
+  const quoteSummaryCandidates: Array<{ idx: number; symbol: string; currentPrice: number | null; priority: number }> = [];
+  routedItems.forEach(({ route }, idx) => {
+    const y = yahooResults[idx]?.data;
+    if (route.status === "resolved" && y) {
+      const priority = route.market !== "TW" ? 0 : 1;
+      quoteSummaryCandidates.push({
+        idx,
+        symbol: y.yahoo_symbol,
+        currentPrice: y.current_price,
+        priority,
+      });
+    }
+  });
+  quoteSummaryCandidates.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+  const selectedSummaries = quoteSummaryCandidates.slice(0, MAX_BATCH_QUOTE_SUMMARIES);
+
+  // Fetch shared T86 dates, US equity SEC facts/filings, and Yahoo v10 quoteSummaries in parallel
+  const [t86Payloads, secFactsEntries, quoteSummaryEntries] = await Promise.all([
     Promise.all(
       sharedTwDates.map(async (isoDate) => {
         const yyyymmdd = isoDate.replace(/-/g, "");
@@ -427,6 +463,16 @@ export async function runBatchWatchlistCheck(
         }
       }),
     ),
+    Promise.all(
+      selectedSummaries.map(async ({ idx, symbol, currentPrice }) => {
+        try {
+          const summary = await fetchYahooQuoteSummary(symbol, currentPrice);
+          return { idx, summary };
+        } catch {
+          return { idx, summary: null };
+        }
+      }),
+    ),
   ]);
 
   if (t86Payloads.some((p) => p.payload?.stat === "OK")) {
@@ -440,6 +486,14 @@ export async function runBatchWatchlistCheck(
       if (entry.result.status === "ok") {
         sourcesSet.add("SEC EDGAR XBRL (10-K/10-Q)");
       }
+    }
+  }
+
+  const yahooSummaryByIdx = new Map<number, YahooQuoteSummaryResult>();
+  for (const entry of quoteSummaryEntries) {
+    if (entry.summary) {
+      yahooSummaryByIdx.set(entry.idx, entry.summary);
+      sourcesSet.add("Yahoo Finance v10 quoteSummary");
     }
   }
 
@@ -467,6 +521,8 @@ export async function runBatchWatchlistCheck(
         change_pct: null,
         latest_trading_date: null,
         valuation_and_revenue: null,
+        consensus_and_events: null,
+        etf_digest: null,
         tw_institutional_digest: null,
         technical_digest: null,
         risk_digest: null,
@@ -491,6 +547,8 @@ export async function runBatchWatchlistCheck(
         change_pct: null,
         latest_trading_date: null,
         valuation_and_revenue: null,
+        consensus_and_events: null,
+        etf_digest: null,
         tw_institutional_digest: null,
         technical_digest: null,
         risk_digest: null,
@@ -503,7 +561,7 @@ export async function runBatchWatchlistCheck(
 
     succeeded++;
     const y = yahoo.data;
-    sourcesSet.add("Yahoo Finance v8");
+    sourcesSet.add("Yahoo Finance v8 (還原權息)");
     const assetType = inferAssetType(
       route.market,
       route.normalizedCode,
@@ -526,8 +584,10 @@ export async function runBatchWatchlistCheck(
 
     // Market-specific valuation, revenue, institutional flow & compliance
     let pe: number | null = null;
+    let forwardPe: number | null = null;
     let pb: number | null = null;
     let dividendYield: number | null = null;
+    let beta: number | null = null;
     let revYoY: number | null = null;
     let cumRevYoY: number | null = null;
     let fcfMargin: number | null = null;
@@ -610,6 +670,44 @@ export async function runBatchWatchlistCheck(
       }
     }
 
+    // Backfill valuation, analyst consensus, earnings catalyst & ETF digest from Yahoo quoteSummary
+    const ySum = yahooSummaryByIdx.get(i);
+    if (ySum) {
+      if (pe == null) pe = ySum.valuation.trailing_pe;
+      forwardPe = ySum.valuation.forward_pe;
+      if (pb == null) pb = ySum.valuation.price_to_book;
+      if (dividendYield == null) dividendYield = ySum.valuation.dividend_yield_pct;
+      beta = ySum.valuation.beta;
+    }
+
+    const consensusAndEvents: WatchlistCheckItemResult["consensus_and_events"] =
+      ySum &&
+      (ySum.analyst_consensus.analyst_count != null ||
+        ySum.analyst_consensus.target_mean != null ||
+        ySum.events.next_earnings_date != null)
+        ? {
+            recommendation_key: ySum.analyst_consensus.recommendation_key,
+            analyst_count: ySum.analyst_consensus.analyst_count,
+            target_mean: ySum.analyst_consensus.target_mean,
+            upside_to_mean_pct: ySum.analyst_consensus.upside_to_mean_pct,
+            next_earnings_date: ySum.events.next_earnings_date,
+            days_to_earnings: ySum.events.days_to_earnings,
+            is_earnings_imminent: ySum.events.is_earnings_imminent,
+          }
+        : null;
+
+    const etfDigest: WatchlistCheckItemResult["etf_digest"] =
+      assetType === "etf" && ySum?.etf_profile
+        ? {
+            category: ySum.etf_profile.category,
+            expense_ratio_pct: ySum.etf_profile.expense_ratio_pct,
+            top_3_holdings: ySum.etf_profile.top_holdings.slice(0, 3).map((h) => ({
+              symbol: h.symbol || h.name,
+              weight_pct: h.weight_pct,
+            })),
+          }
+        : null;
+
     // Risk Radar (auto-wired with ETF mode & SEC/TWSE fields)
     const risk = evaluateRiskRadar({
       stock_code: route.normalizedCode,
@@ -637,6 +735,9 @@ export async function runBatchWatchlistCheck(
     if (isDisposal) flags.push("🔴 處置股");
     if (secComplianceRedFlag) flags.push("🔴 SEC合規預警");
     if (insiderContinuousSelling) flags.push("⚠️ 內部人頻繁申報售股(Form 144)");
+    if (consensusAndEvents?.is_earnings_imminent && consensusAndEvents.next_earnings_date) {
+      flags.push(`📅 財報前夕(${consensusAndEvents.next_earnings_date})`);
+    }
     if (isNotice) flags.push("⚠️ 注意股");
     if (ind.trend_analysis.resonance.resonance === "多週期共振看多") flags.push("多頭共振");
     if (ind.trend_analysis.resonance.resonance === "多週期共振看空") flags.push("空頭共振");
@@ -653,7 +754,13 @@ export async function runBatchWatchlistCheck(
       flags.push(`三大法人連${twInstDigest.total_streak_days}日買超`);
     }
 
-    if (risk.light === "🔴" || isDisposal || (twInstDigest && twInstDigest.total_streak_days <= -5)) {
+    if (
+      risk.light === "🔴" ||
+      isDisposal ||
+      secComplianceRedFlag ||
+      consensusAndEvents?.is_earnings_imminent ||
+      (twInstDigest && twInstDigest.total_streak_days <= -5)
+    ) {
       notableAlerts.push(`${route.normalizedCode}: ${flags.join("、") || risk.summary_line}`);
     } else if (
       ind.technical_indicators.rsi.value != null &&
@@ -691,13 +798,17 @@ export async function runBatchWatchlistCheck(
           ? null
           : {
               pe,
+              forward_pe: forwardPe,
               pb,
               dividend_yield_pct: dividendYield,
+              beta,
               revenue_yoy_pct: revYoY,
               cum_revenue_yoy_pct: cumRevYoY,
               fcf_margin_pct: fcfMargin,
               debt_to_asset_ratio_pct: debtRatio,
             },
+      consensus_and_events: consensusAndEvents,
+      etf_digest: etfDigest,
       tw_institutional_digest: twInstDigest,
       technical_digest: {
         daily_trend: ind.trend_analysis.daily.trend,

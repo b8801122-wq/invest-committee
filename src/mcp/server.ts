@@ -14,9 +14,9 @@ import { routeSymbol } from "../domain/routing.js";
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.1.0",
+  version: "1.2.0",
   description:
-    "Multi-market institutional stock research MCP server: technical indicators, TWSE/FinMind/SEC EDGAR fundamentals & insider/compliance checks, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
+    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/FinMind/SEC EDGAR & Yahoo consensus/ETF/earnings intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
 
@@ -119,6 +119,8 @@ const SnapshotOutputSchema = z.object({
   current_price: z.number().nullable(),
   previous_close: z.number().nullable(),
   change_pct: z.number().nullable(),
+  fifty_two_week_high: z.number().nullable(),
+  fifty_two_week_low: z.number().nullable(),
   latest_trading_date: z.string().nullable(),
   latest_volume: z.number().nullable(),
   latest_turnover_estimate: z.number().nullable(),
@@ -272,6 +274,72 @@ const SnapshotOutputSchema = z.object({
       note: z.string().nullable(),
     })
     .nullable(),
+  yahoo_quote_summary: z
+    .object({
+      valuation: z.object({
+        trailing_pe: z.number().nullable(),
+        forward_pe: z.number().nullable(),
+        price_to_book: z.number().nullable(),
+        peg_ratio: z.number().nullable(),
+        ev_to_ebitda: z.number().nullable(),
+        dividend_yield_pct: z.number().nullable(),
+        beta: z.number().nullable(),
+        market_cap: z.number().nullable(),
+        roe_pct: z.number().nullable(),
+        profit_margin_pct: z.number().nullable(),
+      }),
+      analyst_consensus: z.object({
+        recommendation_key: z.string().nullable(),
+        recommendation_mean: z.number().nullable(),
+        analyst_count: z.number().nullable(),
+        target_low: z.number().nullable(),
+        target_mean: z.number().nullable(),
+        target_high: z.number().nullable(),
+        upside_to_mean_pct: z.number().nullable(),
+        institutions_held_pct: z.number().nullable(),
+        insiders_held_pct: z.number().nullable(),
+        short_pct_of_float: z.number().nullable(),
+      }),
+      events: z.object({
+        next_earnings_date: z.string().nullable(),
+        days_to_earnings: z.number().nullable(),
+        is_earnings_imminent: z.boolean(),
+        ex_dividend_date: z.string().nullable(),
+      }),
+      etf_profile: z
+        .object({
+          category: z.string().nullable(),
+          family: z.string().nullable(),
+          expense_ratio_pct: z.number().nullable(),
+          top_holdings: z.array(
+            z.object({
+              symbol: z.string(),
+              name: z.string(),
+              weight_pct: z.number(),
+            }),
+          ),
+        })
+        .nullable(),
+      data_quality_notes: z.array(z.string()),
+      source: z.string(),
+    })
+    .nullable(),
+  recent_news: z.array(
+    z.object({
+      title: z.string(),
+      publisher: z.string().nullable(),
+      published_at: z.string().nullable(),
+      link: z.string().nullable(),
+    }),
+  ),
+  suggested_candidates: z.array(
+    z.object({
+      symbol: z.string(),
+      shortname: z.string(),
+      exchange: z.string().nullable(),
+      quote_type: z.string().nullable(),
+    }),
+  ),
   data_sources: z.array(z.string()),
   degraded_reasons: z.array(z.string()),
   missing_fields: z.array(z.string()),
@@ -597,12 +665,37 @@ const BatchWatchlistOutputSchema = z.object({
       valuation_and_revenue: z
         .object({
           pe: z.number().nullable(),
+          forward_pe: z.number().nullable(),
           pb: z.number().nullable(),
           dividend_yield_pct: z.number().nullable(),
+          beta: z.number().nullable(),
           revenue_yoy_pct: z.number().nullable(),
           cum_revenue_yoy_pct: z.number().nullable(),
           fcf_margin_pct: z.number().nullable(),
           debt_to_asset_ratio_pct: z.number().nullable(),
+        })
+        .nullable(),
+      consensus_and_events: z
+        .object({
+          recommendation_key: z.string().nullable(),
+          analyst_count: z.number().nullable(),
+          target_mean: z.number().nullable(),
+          upside_to_mean_pct: z.number().nullable(),
+          next_earnings_date: z.string().nullable(),
+          days_to_earnings: z.number().nullable(),
+          is_earnings_imminent: z.boolean(),
+        })
+        .nullable(),
+      etf_digest: z
+        .object({
+          category: z.string().nullable(),
+          expense_ratio_pct: z.number().nullable(),
+          top_3_holdings: z.array(
+            z.object({
+              symbol: z.string(),
+              weight_pct: z.number(),
+            }),
+          ),
         })
         .nullable(),
       tw_institutional_digest: z
