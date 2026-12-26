@@ -7,6 +7,7 @@ import { evaluateFundamentals } from "../domain/fundamental.js";
 import { getCommitteeGuide } from "../domain/guides.js";
 import { performTechnicalAnalysis } from "../domain/indicators.js";
 import { fetchStockSnapshot, fetchTwseExtras, fetchYahooHistory } from "../domain/market-data.js";
+import { analyzePortfolioAllocation } from "../domain/portfolio-opt.js";
 import { evaluateRiskRadar } from "../domain/risk-radar.js";
 import { routeSymbol } from "../domain/routing.js";
 
@@ -18,6 +19,7 @@ export const SERVER_INFO = {
 export const TOOL_NAMES = [
   "get_stock_snapshot",
   "batch_watchlist_check",
+  "analyze_portfolio_allocation",
   "calculate_technical_indicators",
   "evaluate_fundamentals",
   "evaluate_risk_radar",
@@ -530,6 +532,108 @@ const BatchWatchlistOutputSchema = z.object({
   fetch_time_utc: z.string(),
 });
 
+const PortfolioMetricsSchema = z.object({
+  annualized_return_pct: z.number(),
+  annualized_volatility_pct: z.number(),
+  sharpe_ratio: z.number(),
+  sortino_ratio: z.number(),
+  max_drawdown_pct: z.number(),
+  var_95_daily_pct: z.number(),
+  cvar_95_daily_pct: z.number(),
+  effective_n_assets: z.number(),
+});
+
+const PortfolioAnalysisOutputSchema = z.object({
+  status: z.enum(["ok", "error"]),
+  error_note: z.string().nullable(),
+  window: z.object({
+    range: z.string(),
+    aligned_trading_days: z.number(),
+    start_date: z.string().nullable(),
+    end_date: z.string().nullable(),
+    alignment_method: z.enum(["intersection", "forward_fill"]),
+    risk_free_rate_pct: z.number(),
+  }),
+  current_portfolio: z
+    .object({
+      weight_basis: z.enum(["current_value", "shares_x_price", "target_weights", "equal_weight"]),
+      total_current_value: z.number().nullable(),
+      metrics: PortfolioMetricsSchema,
+    })
+    .nullable(),
+  optimized_models: z
+    .object({
+      hrp: z.object({
+        weights_pct: z.record(z.string(), z.number()),
+        cluster_order: z.array(z.string()),
+        metrics: PortfolioMetricsSchema,
+      }),
+      erc: z.object({
+        weights_pct: z.record(z.string(), z.number()),
+        metrics: PortfolioMetricsSchema,
+      }),
+      inverse_volatility: z.object({
+        weights_pct: z.record(z.string(), z.number()),
+        metrics: PortfolioMetricsSchema,
+      }),
+    })
+    .nullable(),
+  correlation: z
+    .object({
+      matrix: z.record(z.string(), z.record(z.string(), z.number())),
+      high_correlation_pairs: z.array(
+        z.object({ pair: z.string(), correlation: z.number(), warning: z.string() }),
+      ),
+      low_correlation_hedges: z.array(
+        z.object({ pair: z.string(), correlation: z.number(), note: z.string() }),
+      ),
+    })
+    .nullable(),
+  assets: z.array(
+    z.object({
+      symbol: z.string(),
+      market: MarketEnum,
+      role_note: z.string().nullable(),
+      latest_price: z.number(),
+      annualized_return_pct: z.number(),
+      annualized_volatility_pct: z.number(),
+      current_weight_pct: z.number(),
+      target_weight_pct: z.number().nullable(),
+      drift_pct: z.number().nullable(),
+      risk_contribution_pct: z.number(),
+      hrp_weight_pct: z.number(),
+      erc_weight_pct: z.number(),
+      inverse_vol_weight_pct: z.number(),
+    }),
+  ),
+  rebalancing_plan: z
+    .object({
+      mode: z.enum(["buy_only_dca", "full_rebalance"]),
+      target_source: z.string(),
+      new_cash_to_invest: z.number(),
+      projected_total_value: z.number().nullable(),
+      max_abs_drift_before_pct: z.number(),
+      max_abs_drift_after_pct: z.number(),
+      actions: z.array(
+        z.object({
+          symbol: z.string(),
+          action: z.enum(["買入", "賣出", "維持"]),
+          current_weight_pct: z.number(),
+          target_weight_pct: z.number(),
+          projected_weight_pct: z.number(),
+          amount_delta: z.number(),
+          estimated_shares: z.number().nullable(),
+          note: z.string(),
+        }),
+      ),
+    })
+    .nullable(),
+  warnings: z.array(z.string()),
+  data_sources: z.array(z.string()),
+  disclaimer: z.string(),
+  fetch_time_utc: z.string(),
+});
+
 /**
  * Factory creating a fresh stateless McpServer instance per Streamable HTTP request.
  */
@@ -590,6 +694,54 @@ export function createInvestCommitteeServer(): McpServer {
     },
     async ({ items, range }) => {
       const result = await runBatchWatchlistCheck(items, range ?? "6mo");
+      return toToolResult(result as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 3. analyze_portfolio_allocation
+  server.registerTool(
+    "analyze_portfolio_allocation",
+    {
+      title: "Portfolio Allocation, HRP & Rebalancing",
+      description:
+        "計算投資組合相關係數矩陣、夏普值/最大回撤/風險貢獻、HRP階層風險平價與只買不賣定投再平衡。",
+      inputSchema: z.object({
+        assets: z
+          .array(
+            z.object({
+              symbol: z.string().min(1).describe("股票或ETF代碼（如 SCHG、BRK.B、IAUM、0050、2881）"),
+              market: MarketEnum.optional(),
+              current_value: z.number().nonnegative().optional().describe("目前持有市值（同幣別，建議優先提供）"),
+              shares: z.number().nonnegative().optional().describe("持股股數（未填 current_value 且同幣別時使用）"),
+              target_weight_pct: z.number().min(0).max(100).optional().describe("目標配置權重 %（如 55、35、10）"),
+              role_note: z.string().optional(),
+            }),
+          )
+          .min(2)
+          .max(15)
+          .describe("組合標的清單（2-15 檔）"),
+        range: z.enum(["6mo", "1y", "2y"]).optional().describe("歷史報酬計算區間，預設 1y"),
+        risk_free_rate_pct: z.number().min(0).max(20).optional().describe("年化無風險利率 %，預設 4.0"),
+        new_cash_to_invest: z
+          .number()
+          .nonnegative()
+          .optional()
+          .describe("本期新投入定投資金（同幣別），填入即計算只買不賣再平衡買入分配"),
+        rebalance_mode: z
+          .enum(["buy_only_dca", "full_rebalance"])
+          .optional()
+          .describe("再平衡模式：有新資金預設 buy_only_dca（只買不賣），否則 full_rebalance"),
+        optimization_target: z
+          .enum(["target_weights", "hrp", "erc", "inverse_volatility"])
+          .optional()
+          .describe("再平衡目標基準：有設 target_weight_pct 預設 target_weights，否則 hrp"),
+        drift_threshold_pct: z.number().positive().max(50).optional().describe("偏離觸發門檻 %，預設 3.0"),
+      }),
+      outputSchema: PortfolioAnalysisOutputSchema,
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const result = await analyzePortfolioAllocation(args);
       return toToolResult(result as unknown as Record<string, unknown>);
     },
   );
