@@ -10,6 +10,7 @@
  * - E5: Outbound FetchLimiter concurrency throttling + Cloudflare `cf.cacheTtl` edge caching + isolate TTL cache
  */
 
+import { fetchTwMisRealtimeQuotes } from "./tw-realtime.js";
 import { fetchYahooChartResilient } from "./yahoo-client.js";
 
 const FETCH_TIMEOUT_MS = 7500;
@@ -806,7 +807,7 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
   const todayIso = getTaipeiIsoDate(now);
   const sources: string[] = [];
 
-  const [pcrRes, futRes, holRes, taiexRes, fxRes] = await Promise.allSettled([
+  const [pcrRes, futRes, holRes, taiexRes, fxRes, taiexMisRes] = await Promise.allSettled([
     fetchTwOpenJson<GenericRecord[]>("https://openapi.taifex.com.tw/v1/PutCallRatio", 1800),
     fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
@@ -818,6 +819,7 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
     ),
     fetchYahooChartResilient(["^TWII"], "3mo"),
     fetchYahooChartResilient(["TWD=X"], "3mo"),
+    fetchTwMisRealtimeQuotes([{ code: "t00", marketKind: "tse" }]),
   ]);
 
   // 1. Holiday calendar
@@ -826,9 +828,22 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
   if (holidays.length > 0) sources.push("TWSE OpenAPI 休市日表");
   const calendar = evaluateHolidayCalendar(holidays, todayIso);
 
-  // 2. TAIEX
+  // 2. TAIEX (prefer zero-delay TWSE MIS tse_t00.tw when fresh, fallback to Yahoo ^TWII)
   const taiexData = taiexRes.status === "fulfilled" ? taiexRes.value.data : null;
   if (taiexData) sources.push(taiexData.data_source);
+  const taiexMis =
+    taiexMisRes.status === "fulfilled" ? (taiexMisRes.value.get("t00") ?? null) : null;
+  const useMisTaiex =
+    taiexMis != null &&
+    taiexMis.price != null &&
+    (taiexMis.date ?? "") >= (taiexData?.latest_date ?? "");
+  if (useMisTaiex) sources.push("TWSE MIS 即時加權指數");
+
+  const taiexDate = useMisTaiex ? (taiexMis.date ?? taiexData?.latest_date ?? null) : (taiexData?.latest_date ?? null);
+  const taiexClose = useMisTaiex ? taiexMis.price : (taiexData?.current_price ?? null);
+  const taiexChangePct = useMisTaiex
+    ? (taiexMis.change_pct ?? taiexData?.change_pct ?? null)
+    : (taiexData?.change_pct ?? null);
 
   // 3. USD/TWD FX
   const fxData = fxRes.status === "fulfilled" ? fxRes.value.data : null;
@@ -900,9 +915,9 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
   const derivSentiment = signals.length > 0 ? signals.join("；") : "期權籌碼暫未取得";
 
   const regimeParts: string[] = [];
-  if (taiexData?.current_price != null) {
+  if (taiexClose != null) {
     regimeParts.push(
-      `加權指數 ${taiexData.current_price}（${taiexData.change_pct != null ? `${taiexData.change_pct >= 0 ? "+" : ""}${taiexData.change_pct}%` : "—"}）`,
+      `加權指數 ${taiexClose}（${taiexChangePct != null ? `${taiexChangePct >= 0 ? "+" : ""}${taiexChangePct}%` : "—"}）`,
     );
   }
   regimeParts.push(derivSentiment);
@@ -912,9 +927,9 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
     as_of_taipei_date: todayIso,
     market_calendar: calendar,
     taiex: {
-      date: taiexData?.latest_date ?? null,
-      close: taiexData?.current_price ?? null,
-      change_pct: taiexData?.change_pct ?? null,
+      date: taiexDate,
+      close: taiexClose,
+      change_pct: taiexChangePct,
       fifty_two_week_high: taiexData?.fifty_two_week_high ?? null,
       fifty_two_week_low: taiexData?.fifty_two_week_low ?? null,
     },
@@ -936,7 +951,7 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
       derivatives_sentiment: derivSentiment,
     },
     regime_summary: regimeParts.join("｜"),
-    data_sources: sources,
+    data_sources: [...new Set(sources)],
     disclaimer: MANDATORY_DISCLAIMER,
     fetch_time_utc: now.toISOString(),
   };

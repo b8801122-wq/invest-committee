@@ -12,13 +12,14 @@ import { evaluateRiskRadar } from "../domain/risk-radar.js";
 import { routeSymbol } from "../domain/routing.js";
 import { fetchSuperinvestor13f } from "../domain/sec-13f.js";
 import { fetchTwMarketContext } from "../domain/tw-open-intel.js";
+import { fetchTwMisRealtimeQuotes } from "../domain/tw-realtime.js";
 
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.5.0",
+  version: "1.6.0",
   description:
-    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/TPEx/MIS ETF/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
+    "Multi-market institutional stock research MCP server: TWSE MIS zero-delay quotes & 5-level spread, Google News zh-TW RSS, adjusted technicals, TWSE/TPEx/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, HRP & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
 
@@ -144,6 +145,30 @@ const SnapshotOutputSchema = z.object({
   latest_volume: z.number().nullable(),
   latest_turnover_estimate: z.number().nullable(),
   historical_days_available: z.number(),
+  tw_realtime_quote: z
+    .object({
+      code: z.string(),
+      name: z.string().nullable(),
+      exchange: z.enum(["TWSE", "TPEx", "INDEX"]),
+      date: z.string().nullable(),
+      time_taipei: z.string().nullable(),
+      price: z.number().nullable(),
+      price_basis: z.enum(["last_trade", "best_bid", "best_ask", "prev_close", "unavailable"]),
+      previous_close: z.number().nullable(),
+      change_pct: z.number().nullable(),
+      open: z.number().nullable(),
+      high: z.number().nullable(),
+      low: z.number().nullable(),
+      limit_up: z.number().nullable(),
+      limit_down: z.number().nullable(),
+      volume_lots: z.number().nullable(),
+      best_bid: z.number().nullable(),
+      best_ask: z.number().nullable(),
+      bid_ask_spread_pct: z.number().nullable(),
+      spread_warning: z.string().nullable(),
+      source: z.string(),
+    })
+    .nullable(),
   tw_valuation: z
     .object({
       pe: z.number().nullable(),
@@ -739,6 +764,21 @@ const DayTradingOutputSchema = z.object({
     volume_ratio: z.number().nullable(),
     daily_turnover_twd: z.number().nullable(),
   }),
+  intraday_realtime: z
+    .object({
+      price: z.number().nullable(),
+      time_taipei: z.string().nullable(),
+      open: z.number().nullable(),
+      high: z.number().nullable(),
+      low: z.number().nullable(),
+      best_bid: z.number().nullable(),
+      best_ask: z.number().nullable(),
+      bid_ask_spread_pct: z.number().nullable(),
+      spread_warning: z.string().nullable(),
+      limit_up: z.number().nullable(),
+      limit_down: z.number().nullable(),
+    })
+    .nullable(),
   battlefield_zone: z.object({
     low: z.number().nullable(),
     high: z.number().nullable(),
@@ -865,6 +905,8 @@ const BatchWatchlistOutputSchema = z.object({
           flow_signal: z.string(),
           margin_utilization_pct: z.number().nullable(),
           short_to_margin_ratio_pct: z.number().nullable(),
+          realtime_time_taipei: z.string().nullable(),
+          bid_ask_spread_pct: z.number().nullable(),
         })
         .nullable(),
       technical_digest: z
@@ -1378,6 +1420,7 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
         let dataSource = "caller-provided historical OHLCV";
         let latestDate: string | undefined;
         let turnoverTwd: number | null = null;
+        let marketKind: "tse" | "otc" | "auto" = "auto";
 
         if (!bars) {
           const yahoo = await fetchYahooHistory(routed.yahooCandidates, "6mo");
@@ -1397,6 +1440,33 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
           dataSource = yahoo.data.data_source;
           latestDate = yahoo.data.latest_date ?? undefined;
           turnoverTwd = yahoo.data.latest_turnover_estimate;
+          marketKind = yahoo.data.yahoo_symbol.endsWith(".TWO") ? "otc" : "tse";
+        }
+
+        const cleanCode = routed.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+        const shouldFetchLiveMis = !historical || !gate_override;
+
+        const [gate, misMap] = await Promise.all([
+          gate_override
+            ? Promise.resolve({
+                ...gate_override,
+                source_note: gate_override.source_note ?? "caller-provided gate status",
+              })
+            : fetchTwseExtras(routed.normalizedCode).then((e) => e.gate),
+          shouldFetchLiveMis
+            ? fetchTwMisRealtimeQuotes([{ code: cleanCode, marketKind }]).catch(() => new Map())
+            : Promise.resolve(new Map()),
+        ]);
+
+        const realtimeQuote = misMap.get(cleanCode) ?? null;
+        if (
+          !historical &&
+          realtimeQuote &&
+          realtimeQuote.price != null &&
+          (realtimeQuote.date ?? "") >= (latestDate ?? "")
+        ) {
+          currentPrice = realtimeQuote.price;
+          latestDate = realtimeQuote.date ?? latestDate;
         }
 
         const indicators = performTechnicalAnalysis({
@@ -1408,17 +1478,11 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
           historical: bars,
         });
 
-        const gate = gate_override
-          ? {
-              ...gate_override,
-              source_note: gate_override.source_note ?? "caller-provided gate status",
-            }
-          : (await fetchTwseExtras(routed.normalizedCode)).gate;
-
         const result = analyzeTwDayTrading({
           stock_code: routed.normalizedCode,
           indicators,
           gate,
+          realtime_quote: realtimeQuote,
           daily_turnover_twd: turnoverTwd,
           total_capital_twd,
           max_single_position_pct,

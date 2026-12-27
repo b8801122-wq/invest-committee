@@ -30,6 +30,11 @@ import {
   type TwseMarginSnapshot,
 } from "./tw-open-intel.js";
 import {
+  fetchGoogleNewsZhTw,
+  fetchTwMisRealtimeQuotes,
+  type TwRealtimeQuote,
+} from "./tw-realtime.js";
+import {
   fetchYahooChartResilient,
   fetchYahooQuoteSummary,
   fetchYahooSearchAndNews,
@@ -42,6 +47,7 @@ import {
 export type {
   TwEtfIntel,
   TwGovernanceAndEvents,
+  TwRealtimeQuote,
   TwseFhQuarterlyFinancials,
   TwseMarginSnapshot,
   YahooChartResult,
@@ -88,6 +94,7 @@ export interface StockSnapshotResult {
   latest_volume: number | null;
   latest_turnover_estimate: number | null;
   historical_days_available: number;
+  tw_realtime_quote: TwRealtimeQuote | null;
   tw_valuation: TwExtrasResult["valuation"] | null;
   tw_monthly_revenue: TwExtrasResult["monthly_revenue"] | null;
   tw_compliance_and_daytrading: DayTradingGateStatus | null;
@@ -390,6 +397,7 @@ export async function fetchStockSnapshot(
           latest_volume: null,
           latest_turnover_estimate: null,
           historical_days_available: 0,
+          tw_realtime_quote: null,
           tw_valuation: null,
           tw_monthly_revenue: null,
           tw_compliance_and_daytrading: null,
@@ -448,6 +456,7 @@ export async function fetchStockSnapshot(
         latest_volume: null,
         latest_turnover_estimate: null,
         historical_days_available: 0,
+        tw_realtime_quote: null,
         tw_valuation: twExtras?.valuation ?? null,
         tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
         tw_compliance_and_daytrading: twExtras?.gate ?? null,
@@ -479,8 +488,16 @@ export async function fetchStockSnapshot(
   const isTwEtf = routed.market === "TW" && assetTypeHint === "etf";
   const isTwEquity = routed.market === "TW" && assetTypeHint !== "etf";
   const isTwFh = isTwEquity && TW_FINANCIAL_HOLDING_CODES.has(cleanTwCode);
+  const twMisMarketKind: "tse" | "otc" = y.yahoo_symbol.endsWith(".TWO") ? "otc" : "tse";
 
-  // Enrich in parallel: TWSE T86 / SEC EDGAR / Yahoo v10 quoteSummary / News / TW E1-E3 Intel
+  const gnewsQuery =
+    routed.market === "TW"
+      ? `${cleanTwCode} 台股`
+      : routed.market === "HK"
+        ? `${routed.normalizedCode} 港股`
+        : "";
+
+  // Enrich in parallel: TWSE MIS real-time / Google News zh-TW / T86 / SEC EDGAR / Yahoo v10 / TW E1-E3 Intel
   const [
     twInstRaw,
     usSecFin,
@@ -490,6 +507,8 @@ export async function fetchStockSnapshot(
     twGovTables,
     twMarginMap,
     twFhMap,
+    twRealtimeMap,
+    googleNewsZhTw,
   ] = await Promise.all([
     routed.market === "TW"
       ? fetchTwseInstitutionalFlow(
@@ -511,7 +530,42 @@ export async function fetchStockSnapshot(
       : Promise.resolve(null),
     routed.market === "TW" ? fetchTwseMarginMap().catch(() => null) : Promise.resolve(null),
     isTwFh ? fetchTwseFhFinancialsMap().catch(() => null) : Promise.resolve(null),
+    routed.market === "TW"
+      ? fetchTwMisRealtimeQuotes([{ code: cleanTwCode, marketKind: twMisMarketKind }]).catch(
+          () => new Map<string, TwRealtimeQuote>(),
+        )
+      : Promise.resolve(new Map<string, TwRealtimeQuote>()),
+    gnewsQuery ? fetchGoogleNewsZhTw(gnewsQuery, 4).catch(() => []) : Promise.resolve([]),
   ]);
+
+  const twRealtimeQuote = routed.market === "TW" ? (twRealtimeMap.get(cleanTwCode) ?? null) : null;
+  const useMisRealtime =
+    twRealtimeQuote != null &&
+    twRealtimeQuote.price != null &&
+    (twRealtimeQuote.date ?? "") >= (y.latest_date ?? "");
+
+  const effectivePrice = useMisRealtime ? twRealtimeQuote.price : y.current_price;
+  const effectivePrevClose = useMisRealtime
+    ? (twRealtimeQuote.previous_close ?? y.previous_close)
+    : y.previous_close;
+  const effectiveChangePct = useMisRealtime
+    ? (twRealtimeQuote.change_pct ?? y.change_pct)
+    : y.change_pct;
+  const effectiveLatestDate = useMisRealtime
+    ? (twRealtimeQuote.date ?? y.latest_date)
+    : y.latest_date;
+  const effectiveCompanyName = twRealtimeQuote?.name || y.short_name;
+
+  // Merge Traditional Chinese Google News RSS ahead of Yahoo English news (deduped, max 5)
+  const mergedNews: YahooNewsHeadline[] = [];
+  const seenNewsTitles = new Set<string>();
+  for (const item of [...googleNewsZhTw, ...yahooNewsRes.news]) {
+    const key = item.title.trim().toLowerCase();
+    if (!key || seenNewsTitles.has(key)) continue;
+    seenNewsTitles.add(key);
+    mergedNews.push(item);
+    if (mergedNews.length >= 5) break;
+  }
 
   const twGovEvents = twGovTables ? extractTwGovernanceForCode(twGovTables, cleanTwCode) : null;
   const twMarginSnap = twMarginMap ? (twMarginMap.get(cleanTwCode) ?? null) : null;
@@ -556,6 +610,9 @@ export async function fetchStockSnapshot(
   }
 
   const sources = [y.data_source, ...(twExtras?.sources_used ?? [])];
+  if (twRealtimeQuote) {
+    sources.push(twRealtimeQuote.source);
+  }
   if (twInstFlow && twInstFlow.days_available > 0 && !sources.includes(twInstFlow.source)) {
     sources.push(twInstFlow.source);
   }
@@ -576,6 +633,9 @@ export async function fetchStockSnapshot(
   if (yahooSummary) {
     sources.push(yahooSummary.source);
   }
+  if (googleNewsZhTw.length > 0) {
+    sources.push("Google News RSS (zh-TW)");
+  }
   if (yahooNewsRes.news.length > 0) {
     sources.push("Yahoo Finance v1 News");
   }
@@ -583,7 +643,7 @@ export async function fetchStockSnapshot(
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 改用 Yahoo Finance v8/v10、TWSE/TPEx OpenAPI、MIS ETF 淨值專區與 FinMind API v4 公開源。",
+      "遠端 Cloudflare Worker 改用 TWSE MIS 即時報價、Yahoo Finance v8/v10、TWSE/TPEx OpenAPI、Google News RSS 與 FinMind API v4 公開源。",
     );
   } else if (routed.market === "US") {
     degradedReasons.push(
@@ -629,18 +689,19 @@ export async function fetchStockSnapshot(
       market: routed.market,
       asset_type_hint: assetTypeHint,
       route_reason: routed.reason,
-      company_name: y.short_name,
+      company_name: effectiveCompanyName,
       currency: y.currency,
       exchange: y.exchange_name,
-      current_price: y.current_price,
-      previous_close: y.previous_close,
-      change_pct: y.change_pct,
+      current_price: effectivePrice,
+      previous_close: effectivePrevClose,
+      change_pct: effectiveChangePct,
       fifty_two_week_high: y.fifty_two_week_high,
       fifty_two_week_low: y.fifty_two_week_low,
-      latest_trading_date: y.latest_date,
+      latest_trading_date: effectiveLatestDate,
       latest_volume: y.latest_volume,
       latest_turnover_estimate: y.latest_turnover_estimate,
       historical_days_available: y.historical.length,
+      tw_realtime_quote: twRealtimeQuote,
       tw_valuation: twValuation,
       tw_monthly_revenue: twExtras?.monthly_revenue ?? null,
       tw_compliance_and_daytrading: twExtras?.gate ?? null,
@@ -652,7 +713,7 @@ export async function fetchStockSnapshot(
       tw_fh_financials: twFhFin,
       us_sec_financials: usSecFin,
       yahoo_quote_summary: yahooSummary,
-      recent_news: yahooNewsRes.news,
+      recent_news: mergedNews,
       suggested_candidates: [],
       data_sources: [...new Set(sources)],
       degraded_reasons: degradedReasons,

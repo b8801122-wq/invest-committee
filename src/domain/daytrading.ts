@@ -4,6 +4,7 @@
  */
 
 import type { IndicatorsResult } from "./indicators.js";
+import type { TwRealtimeQuote } from "./tw-realtime.js";
 
 export interface DayTradingGateStatus {
   is_eligible_day_trading: boolean | null; // null = 未獲取
@@ -17,6 +18,7 @@ export interface DayTradingInput {
   stock_code: string;
   indicators: IndicatorsResult;
   gate: DayTradingGateStatus;
+  realtime_quote?: TwRealtimeQuote | null;
   daily_turnover_twd?: number | null;
   total_capital_twd?: number;
   max_single_position_pct?: number;
@@ -51,6 +53,19 @@ export interface DayTradingResult {
     volume_ratio: number | null;
     daily_turnover_twd: number | null;
   };
+  intraday_realtime: {
+    price: number | null;
+    time_taipei: string | null;
+    open: number | null;
+    high: number | null;
+    low: number | null;
+    best_bid: number | null;
+    best_ask: number | null;
+    bid_ask_spread_pct: number | null;
+    spread_warning: string | null;
+    limit_up: number | null;
+    limit_down: number | null;
+  } | null;
   battlefield_zone: {
     low: number | null;
     high: number | null;
@@ -69,7 +84,7 @@ export interface DayTradingResult {
 }
 
 const CAPABILITY_BOUNDARY =
-  "本報告基於日K＋公開日報推導，不含分時、五檔、內外盤、券商分點等 tick 級當沖資訊；如需即時分時資料請接富途 OpenD 或券商看盤軟體。技術指標由程式實算。";
+  "本報告決戰帶與停損係基於日K＋公開日報推導，盤中即時成交價與最佳買賣一檔取自 TWSE MIS 快照（不含逐筆成交、內外盤比與券商分點等 tick 級資訊）。技術指標由程式實算。";
 const DAYTRADING_DISCLAIMER =
   "市場有風險，當沖尤甚。做劇本、不做信仰；僅供研究參考，非投資建議，下單與盈虧自負。";
 
@@ -78,12 +93,29 @@ function round2(n: number): number {
 }
 
 export function analyzeTwDayTrading(input: DayTradingInput): DayTradingResult {
-  const { indicators, gate } = input;
+  const { indicators, gate, realtime_quote: rt } = input;
   const currentPrice = indicators.current_price;
   const atr = indicators.technical_indicators.atr.atr;
   const atrPct = indicators.technical_indicators.atr.atr_pct;
   const amp5 = indicators.volume_analysis.amplitude_5_pct ?? null;
   const volRatio = indicators.volume_analysis.volume_ratio ?? null;
+
+  const intradayRealtime: DayTradingResult["intraday_realtime"] =
+    rt && (rt.price != null || rt.best_bid != null || rt.best_ask != null)
+      ? {
+          price: rt.price,
+          time_taipei: rt.time_taipei,
+          open: rt.open,
+          high: rt.high,
+          low: rt.low,
+          best_bid: rt.best_bid,
+          best_ask: rt.best_ask,
+          bid_ask_spread_pct: rt.bid_ask_spread_pct,
+          spread_warning: rt.spread_warning,
+          limit_up: rt.limit_up,
+          limit_down: rt.limit_down,
+        }
+      : null;
 
   // §1 Gate evaluation
   const blocked =
@@ -208,6 +240,10 @@ export function analyzeTwDayTrading(input: DayTradingInput): DayTradingResult {
       suitability = "觀望";
       reasons.push(`ATR% ${atrPct}% 偏低，波動不足`);
     }
+
+    if (rt?.spread_warning) {
+      reasons.push(rt.spread_warning);
+    }
   }
 
   // §7 Playbook (suppressed when gate is blocked!)
@@ -253,7 +289,7 @@ export function analyzeTwDayTrading(input: DayTradingInput): DayTradingResult {
     };
   }
 
-  const line1 = `波動流動性：${suitability}（ATR% ${atrPct ?? "未獲取"}／5日均振幅 ${amp5 ?? "未獲取"}%／量比 ${volRatio ?? "未獲取"}／成交值 ${input.daily_turnover_twd != null ? `NT$ ${Math.round(input.daily_turnover_twd).toLocaleString()}` : "未獲取"}）`;
+  const line1 = `波動流動性：${suitability}（ATR% ${atrPct ?? "未獲取"}／5日均振幅 ${amp5 ?? "未獲取"}%／量比 ${volRatio ?? "未獲取"}／成交值 ${input.daily_turnover_twd != null ? `NT$ ${Math.round(input.daily_turnover_twd).toLocaleString()}` : "未獲取"}${rt?.bid_ask_spread_pct != null ? `／即時價差 ${rt.bid_ask_spread_pct}%` : ""}）`;
   const line2 = `技術決戰帶：${bfLow != null && bfHigh != null ? `${bfLow}–${bfHigh}` : "未獲取"}（站上/跌破帶量確認方向）；日內停損 ≤0.5×ATR＝${maxStopDist != null ? `${maxStopDist} 元（${maxStopPct}%）` : "未獲取"}`;
   const line3 =
     playbook != null
@@ -275,6 +311,7 @@ export function analyzeTwDayTrading(input: DayTradingInput): DayTradingResult {
       volume_ratio: volRatio,
       daily_turnover_twd: input.daily_turnover_twd ?? null,
     },
+    intraday_realtime: intradayRealtime,
     battlefield_zone: {
       low: bfLow,
       high: bfHigh,

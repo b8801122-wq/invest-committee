@@ -35,6 +35,7 @@ import {
   parseMisEtfMap,
   TW_FINANCIAL_HOLDING_CODES,
 } from "./tw-open-intel.js";
+import { fetchTwMisRealtimeQuotes, type TwMisTarget } from "./tw-realtime.js";
 import { fetchYahooQuoteSummary, type YahooQuoteSummaryResult } from "./yahoo-client.js";
 
 const FETCH_TIMEOUT_MS = 7000;
@@ -107,6 +108,8 @@ export interface WatchlistCheckItemResult {
     flow_signal: string;
     margin_utilization_pct: number | null;
     short_to_margin_ratio_pct: number | null;
+    realtime_time_taipei: string | null;
+    bid_ask_spread_pct: number | null;
   } | null;
   technical_digest: {
     daily_trend: string;
@@ -442,10 +445,15 @@ export async function runBatchWatchlistCheck(
   let hasTwEquity = false;
   let hasTwFh = false;
   let hasTwOtcCandidate = false;
+  const twMisTargets: TwMisTarget[] = [];
   routedItems.forEach(({ item, route }, idx) => {
     const y = yahooResults[idx]?.data;
     if (route.market === "TW" && y) {
       const clean = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+      twMisTargets.push({
+        code: clean,
+        marketKind: y.yahoo_symbol.endsWith(".TWO") ? "otc" : "tse",
+      });
       const aType = inferAssetType("TW", route.normalizedCode, y.instrument_type, item.asset_type);
       if (aType === "etf") {
         hasTwEtf = true;
@@ -476,7 +484,7 @@ export async function runBatchWatchlistCheck(
   quoteSummaryCandidates.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
   const selectedSummaries = quoteSummaryCandidates.slice(0, summaryCap);
 
-  // Fetch shared T86 dates, US SEC facts/filings, Yahoo quoteSummaries, and conditional TW E1-E3 tables in parallel
+  // Fetch shared T86 dates, US SEC facts/filings, Yahoo quoteSummaries, 1-call batch TWSE MIS, and conditional TW E1-E3 tables in parallel
   const [
     t86Payloads,
     secFactsEntries,
@@ -487,6 +495,7 @@ export async function runBatchWatchlistCheck(
     twMarginMap,
     twFhMap,
     tpexTables,
+    twMisMap,
   ] = await Promise.all([
     Promise.all(
       sharedTwDates.map(async (isoDate) => {
@@ -544,7 +553,12 @@ export async function runBatchWatchlistCheck(
     hasTwEquity ? fetchTwseMarginMap().catch(() => null) : Promise.resolve(null),
     hasTwFh ? fetchTwseFhFinancialsMap().catch(() => null) : Promise.resolve(null),
     hasTwOtcCandidate ? fetchTpexSharedTables().catch(() => null) : Promise.resolve(null),
+    twMisTargets.length > 0
+      ? fetchTwMisRealtimeQuotes(twMisTargets).catch(() => new Map())
+      : Promise.resolve(new Map()),
   ]);
+
+  if (twMisMap.size > 0) sourcesSet.add("TWSE MIS 即時報價");
 
   const misEtfMap = misEtfPayload ? parseMisEtfMap(misEtfPayload) : null;
   if (misEtfMap && misEtfMap.size > 0) sourcesSet.add("TWSE MIS ETF 淨值與折溢價專區");
@@ -660,14 +674,22 @@ export async function runBatchWatchlistCheck(
       y.instrument_type,
       item.asset_type,
     );
+    const cleanTwCode = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+    const twMis = route.market === "TW" ? (twMisMap.get(cleanTwCode) ?? null) : null;
+    const useMisRealtime =
+      twMis != null && twMis.price != null && (twMis.date ?? "") >= (y.latest_date ?? "");
+    const effectivePrice = useMisRealtime ? twMis.price : y.current_price;
+    const effectiveChangePct = useMisRealtime ? (twMis.change_pct ?? y.change_pct) : y.change_pct;
+    const effectiveLatestDate = useMisRealtime ? (twMis.date ?? y.latest_date) : y.latest_date;
+    const effectiveCompanyName = twMis?.name || y.short_name;
 
     // Indicators
     const ind = performTechnicalAnalysis({
       stock_code: route.normalizedCode,
       market: route.market,
-      current_price: y.current_price ?? undefined,
+      current_price: effectivePrice ?? undefined,
       data_source: y.data_source,
-      fetch_time: y.latest_date ?? undefined,
+      fetch_time: effectiveLatestDate ?? undefined,
       historical: y.historical,
     });
 
@@ -698,7 +720,6 @@ export async function runBatchWatchlistCheck(
     let isFinancialSector = item.is_financial_sector;
 
     let twInstDigest: WatchlistCheckItemResult["tw_institutional_digest"] = null;
-    const cleanTwCode = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
 
     if (route.market === "TW" && twTables) {
       if (isFinancialSector === undefined && TW_FINANCIAL_HOLDING_CODES.has(cleanTwCode)) {
@@ -798,6 +819,8 @@ export async function runBatchWatchlistCheck(
         flow_signal: instSummary.flow_signal,
         margin_utilization_pct: marginSnap?.margin_utilization_pct ?? null,
         short_to_margin_ratio_pct: marginSnap?.short_to_margin_ratio_pct ?? null,
+        realtime_time_taipei: twMis?.time_taipei ?? null,
+        bid_ask_spread_pct: twMis?.bid_ask_spread_pct ?? null,
       };
     } else if (route.market === "US") {
       const sec = secResultByIdx.get(i);
@@ -898,8 +921,8 @@ export async function runBatchWatchlistCheck(
       deferred_revenue_ratio_pct: deferredRatio ?? undefined,
       tw_board_pledged_ratio_pct: pledgeRatioPct,
       major_shareholder_continuous_selling: insiderContinuousSelling,
-      single_day_change_pct: y.change_pct ?? undefined,
-      abnormal_move_trigger: detectAbnormalMove(route.market, y.change_pct),
+      single_day_change_pct: effectiveChangePct ?? undefined,
+      abnormal_move_trigger: detectAbnormalMove(route.market, effectiveChangePct),
       has_investigation_or_disposal_or_delisting: complianceFlag,
     });
 
@@ -923,6 +946,9 @@ export async function runBatchWatchlistCheck(
     }
     if (etfDigest?.premium_discount_pct != null && etfDigest.premium_discount_pct >= 1.5) {
       flags.push(`⚠️ ETF溢價偏高(+${etfDigest.premium_discount_pct}%)`);
+    }
+    if (twMis?.spread_warning && twMis.bid_ask_spread_pct != null) {
+      flags.push(`⚠️ 價差偏寬(${twMis.bid_ask_spread_pct}%)`);
     }
     if (extChgPct != null && Math.abs(extChgPct) >= 2) {
       flags.push(`⚡ 盤前/盤後異動(${extChgPct >= 0 ? "+" : ""}${extChgPct}%)`);
@@ -971,7 +997,7 @@ export async function runBatchWatchlistCheck(
       item.cost_price != null
         ? evaluateHoldingStatus({
             costPrice: item.cost_price,
-            currentPrice: y.current_price,
+            currentPrice: effectivePrice,
             riskLight: risk.light,
             vetoTriggered: risk.veto_triggered,
             twTotalStreakDays: twInstDigest?.total_streak_days,
@@ -986,11 +1012,11 @@ export async function runBatchWatchlistCheck(
       asset_type: assetType,
       role_note: item.role_note ?? null,
       status: "ok",
-      company_name: y.short_name,
+      company_name: effectiveCompanyName,
       currency: y.currency,
-      current_price: y.current_price,
-      change_pct: y.change_pct,
-      latest_trading_date: y.latest_date,
+      current_price: effectivePrice,
+      change_pct: effectiveChangePct,
+      latest_trading_date: effectiveLatestDate,
       valuation_and_revenue:
         assetType === "etf"
           ? null
