@@ -941,3 +941,124 @@ export async function fetchTwMarketContext(now: Date = new Date()): Promise<TwMa
     fetch_time_utc: now.toISOString(),
   };
 }
+
+// ---------- L3: Taiwan Full-Market Chinese Name Resolver (TWSE + TPEx + ETFs) ----------
+
+export interface TwNameCandidate {
+  code: string;
+  yahoo_symbol: string;
+  name: string;
+  exchange: "TWSE" | "TPEx";
+  quote_type: "EQUITY" | "ETF";
+  exact: boolean;
+}
+
+export function matchTwDirectoryEntries(
+  query: string,
+  entries: Array<{ code: string; name: string; exchange: "TWSE" | "TPEx"; quote_type: "EQUITY" | "ETF" }>,
+  limit = 5,
+): TwNameCandidate[] {
+  const q = query.trim().replace(/\s+/g, "");
+  if (!q) return [];
+  const qUpper = q.toUpperCase();
+
+  const seen = new Set<string>();
+  const exactMatches: TwNameCandidate[] = [];
+  const partialMatches: TwNameCandidate[] = [];
+
+  for (const e of entries) {
+    const cleanName = e.name.trim().replace(/\s+/g, "");
+    if (!cleanName || seen.has(e.code)) continue;
+    const nUpper = cleanName.toUpperCase();
+    const isExact = nUpper === qUpper || e.code.toUpperCase() === qUpper;
+    const isPartial = !isExact && (nUpper.includes(qUpper) || qUpper.includes(nUpper));
+    if (!isExact && !isPartial) continue;
+
+    seen.add(e.code);
+    const candidate: TwNameCandidate = {
+      code: e.code,
+      yahoo_symbol: `${e.code}.${e.exchange === "TWSE" ? "TW" : "TWO"}`,
+      name: cleanName,
+      exchange: e.exchange,
+      quote_type: e.quote_type,
+      exact: isExact,
+    };
+    if (isExact) exactMatches.push(candidate);
+    else partialMatches.push(candidate);
+  }
+
+  return [...exactMatches, ...partialMatches].slice(0, limit);
+}
+
+export async function searchTwChineseCandidates(
+  query: string,
+  limit = 5,
+): Promise<TwNameCandidate[]> {
+  const q = query.trim();
+  // Only hit Taiwan official name directories when input contains CJK characters
+  if (!/[\u4e00-\u9fff]/.test(q)) return [];
+
+  const [twseRes, etfRes, tpexRes] = await Promise.allSettled([
+    fetchTwOpenJson<GenericRecord[]>(
+      "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL",
+      3600,
+    ),
+    fetchTwOpenJson<GenericRecord[]>(
+      "https://openapi.twse.com.tw/v1/opendata/t187ap47_L",
+      21600,
+    ),
+    fetchTwOpenJson<GenericRecord[]>(
+      "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis",
+      3600,
+    ),
+  ]);
+
+  const entries: Array<{
+    code: string;
+    name: string;
+    exchange: "TWSE" | "TPEx";
+    quote_type: "EQUITY" | "ETF";
+  }> = [];
+
+  if (twseRes.status === "fulfilled" && Array.isArray(twseRes.value)) {
+    for (const r of twseRes.value) {
+      const code = getTrimmedField(r, "Code");
+      const name = getTrimmedField(r, "Name");
+      if (code && name) {
+        entries.push({
+          code,
+          name,
+          exchange: "TWSE",
+          quote_type: /^00\d/.test(code) ? "ETF" : "EQUITY",
+        });
+      }
+    }
+  }
+
+  if (etfRes.status === "fulfilled" && Array.isArray(etfRes.value)) {
+    for (const r of etfRes.value) {
+      const code = getTrimmedField(r, "基金代號");
+      const shortName = getTrimmedField(r, "基金簡稱");
+      if (code && shortName) {
+        entries.push({ code, name: shortName, exchange: "TWSE", quote_type: "ETF" });
+      }
+    }
+  }
+
+  if (tpexRes.status === "fulfilled" && Array.isArray(tpexRes.value)) {
+    for (const r of tpexRes.value) {
+      const code = getTrimmedField(r, "SecuritiesCompanyCode");
+      const name = getTrimmedField(r, "CompanyName");
+      if (code && name) {
+        entries.push({
+          code,
+          name,
+          exchange: "TPEx",
+          quote_type: /^00\d/.test(code) ? "ETF" : "EQUITY",
+        });
+      }
+    }
+  }
+
+  return matchTwDirectoryEntries(q, entries, limit);
+}

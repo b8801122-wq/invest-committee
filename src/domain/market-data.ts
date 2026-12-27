@@ -22,6 +22,7 @@ import {
   fetchTwOpenJson,
   fetchTwseFhFinancialsMap,
   fetchTwseMarginMap,
+  searchTwChineseCandidates,
   TW_FINANCIAL_HOLDING_CODES,
   type TwEtfIntel,
   type TwGovernanceAndEvents,
@@ -327,54 +328,89 @@ export async function fetchStockSnapshot(
   options?: { finmindToken?: string },
 ): Promise<{ snapshot: StockSnapshotResult; historical: OhlcvBar[] }> {
   const nowIso = new Date().toISOString();
-  const routed = routeSymbol(rawSymbol, marketHint);
+  let routed = routeSymbol(rawSymbol, marketHint);
 
   if (routed.status === "ambiguous" || !routed.market) {
-    const searchRes = await fetchYahooSearchAndNews(rawSymbol, {
-      quotesCount: 5,
-      newsCount: 0,
-    }).catch(() => ({ candidates: [], news: [] }));
+    const [twMatches, searchRes] = await Promise.all([
+      searchTwChineseCandidates(rawSymbol, 5).catch(() => []),
+      fetchYahooSearchAndNews(rawSymbol, { quotesCount: 5, newsCount: 0 }).catch(() => ({
+        candidates: [],
+        news: [],
+      })),
+    ]);
 
-    return {
-      snapshot: {
-        status: "ambiguous",
-        input_symbol: rawSymbol,
-        stock_code: routed.normalizedCode,
-        market: null,
-        asset_type_hint: "unknown",
-        route_reason: routed.reason,
-        company_name: null,
-        currency: null,
-        exchange: null,
-        current_price: null,
-        previous_close: null,
-        change_pct: null,
-        fifty_two_week_high: null,
-        fifty_two_week_low: null,
-        latest_trading_date: null,
-        latest_volume: null,
-        latest_turnover_estimate: null,
-        historical_days_available: 0,
-        tw_valuation: null,
-        tw_monthly_revenue: null,
-        tw_compliance_and_daytrading: null,
-        tw_institutional_flow: null,
-        tw_finmind_fundamentals: null,
-        tw_etf_intel: null,
-        tw_governance_and_events: null,
-        tw_margin_snapshot: null,
-        tw_fh_financials: null,
-        us_sec_financials: null,
-        yahoo_quote_summary: null,
-        recent_news: [],
-        suggested_candidates: searchRes.candidates,
-        data_sources: searchRes.candidates.length > 0 ? ["Yahoo Finance v1 Search"] : [],
-        degraded_reasons: [routed.reason],
-        missing_fields: ["all_market_data"],
-        fetch_time_utc: nowIso,
-      },
-      historical: [],
-    };
+    const exactTw = twMatches.filter((m) => m.exact);
+    if (exactTw.length === 1) {
+      const hit = exactTw[0]!;
+      routed = {
+        input: rawSymbol,
+        status: "resolved",
+        market: "TW",
+        normalizedCode: hit.code,
+        yahooCandidates: [
+          hit.yahoo_symbol,
+          hit.exchange === "TWSE" ? `${hit.code}.TWO` : `${hit.code}.TW`,
+        ],
+        reason: `依 ${hit.exchange} 官方中文名錄精確解析「${hit.name}」→ ${hit.yahoo_symbol}`,
+      };
+    } else {
+      const mergedCandidates: YahooSearchCandidate[] = [
+        ...twMatches.map((m) => ({
+          symbol: m.yahoo_symbol,
+          shortname: m.name,
+          exchange: m.exchange,
+          quote_type: m.quote_type,
+        })),
+        ...searchRes.candidates.filter(
+          (c) => !twMatches.some((m) => m.yahoo_symbol === c.symbol || m.code === c.symbol),
+        ),
+      ].slice(0, 6);
+
+      const sources: string[] = [];
+      if (twMatches.length > 0) sources.push("TWSE/TPEx 官方中文名錄");
+      if (searchRes.candidates.length > 0) sources.push("Yahoo Finance v1 Search");
+
+      return {
+        snapshot: {
+          status: "ambiguous",
+          input_symbol: rawSymbol,
+          stock_code: routed.normalizedCode,
+          market: null,
+          asset_type_hint: "unknown",
+          route_reason: routed.reason,
+          company_name: null,
+          currency: null,
+          exchange: null,
+          current_price: null,
+          previous_close: null,
+          change_pct: null,
+          fifty_two_week_high: null,
+          fifty_two_week_low: null,
+          latest_trading_date: null,
+          latest_volume: null,
+          latest_turnover_estimate: null,
+          historical_days_available: 0,
+          tw_valuation: null,
+          tw_monthly_revenue: null,
+          tw_compliance_and_daytrading: null,
+          tw_institutional_flow: null,
+          tw_finmind_fundamentals: null,
+          tw_etf_intel: null,
+          tw_governance_and_events: null,
+          tw_margin_snapshot: null,
+          tw_fh_financials: null,
+          us_sec_financials: null,
+          yahoo_quote_summary: null,
+          recent_news: [],
+          suggested_candidates: mergedCandidates,
+          data_sources: sources,
+          degraded_reasons: [routed.reason],
+          missing_fields: ["all_market_data"],
+          fetch_time_utc: nowIso,
+        },
+        historical: [],
+      };
+    }
   }
 
   const yahooPromise = fetchYahooHistory(routed.yahooCandidates, range);

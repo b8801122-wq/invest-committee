@@ -43,6 +43,8 @@ export interface SecSubmissionsPayload {
       form?: string[];
       filingDate?: string[];
       items?: string[];
+      accessionNumber?: string[];
+      primaryDocument?: string[];
       primaryDocDescription?: string[];
     };
   };
@@ -55,6 +57,25 @@ export interface SecRisk8kEvent {
   label: string;
 }
 
+export interface SecForm4Trade {
+  date: string;
+  insider_name: string;
+  role: string;
+  code: string;
+  action: "公開市場買進" | "公開市場賣出" | "選擇權/RSU" | "其他";
+  shares: number;
+  price_usd: number | null;
+  value_usd: number | null;
+  filing_url: string;
+}
+
+export interface SecMajorHolderFiling {
+  date: string;
+  form: string;
+  kind: "13D(激進/控制權)" | "13G(被動>5%大股東)";
+  filing_url: string;
+}
+
 export interface SecFilingsSignals {
   checked: boolean;
   form4_count_90d: number;
@@ -62,9 +83,17 @@ export interface SecFilingsSignals {
   latest_form4_date: string | null;
   latest_form144_date: string | null;
   frequent_insider_sale_signal: boolean;
+  open_market_buy_count_sampled: number;
+  open_market_sell_count_sampled: number;
+  open_market_buy_usd_sampled: number;
+  open_market_sell_usd_sampled: number;
+  cluster_buy_signal: boolean;
+  recent_form4_trades: SecForm4Trade[];
+  schedule_13d_13g_12m: SecMajorHolderFiling[];
   late_filing_notices_12m: string[];
   risk_8k_events_12m: SecRisk8kEvent[];
   has_compliance_red_flag: boolean | null;
+  edgar_company_url: string | null;
   summary: string;
 }
 
@@ -271,19 +300,100 @@ function subtractDaysIso(referenceIso: string, days: number): string {
   return new Date(ms - days * 86_400_000).toISOString().slice(0, 10);
 }
 
+function extractTagText(xml: string, tag: string): string | null {
+  const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
+  const m = xml.match(re);
+  if (!m?.[1]) return null;
+  // Unwrap nested <value>...</value> if present
+  const nested = m[1].match(/<value[^>]*>([\s\S]*?)<\/value>/i);
+  const raw = (nested?.[1] ?? m[1]).replace(/<[^>]+>/g, "").trim();
+  return raw || null;
+}
+
+function classifyForm4Code(code: string): SecForm4Trade["action"] {
+  const c = code.trim().toUpperCase();
+  if (c === "P") return "公開市場買進";
+  if (c === "S") return "公開市場賣出";
+  if (c === "M" || c === "A" || c === "F" || c === "C") return "選擇權/RSU";
+  return "其他";
+}
+
+/**
+ * Pure parser for SEC Form 4 XML: distinguishes open-market buys (P), open-market sales (S),
+ * and option/RSU grants/exercises (M/A/F) with insider name, role, shares, and USD value.
+ */
+export function parseForm4Xml(
+  xml: string,
+  filingDate: string,
+  filingUrl: string,
+): SecForm4Trade[] {
+  const ownerName = extractTagText(xml, "rptOwnerName") ?? "Unknown Insider";
+  const officerTitle = extractTagText(xml, "officerTitle");
+  const isDirector = extractTagText(xml, "isDirector") === "1" || extractTagText(xml, "isDirector")?.toLowerCase() === "true";
+  const isTenPct = extractTagText(xml, "isTenPercentOwner") === "1" || extractTagText(xml, "isTenPercentOwner")?.toLowerCase() === "true";
+
+  const role =
+    officerTitle && officerTitle.toLowerCase() !== "see remarks"
+      ? officerTitle
+      : isDirector
+        ? "Director"
+        : isTenPct
+          ? "10% Owner"
+          : officerTitle || "Officer/Insider";
+
+  const blocks = xml.match(/<nonDerivativeTransaction\b[^>]*>[\s\S]*?<\/nonDerivativeTransaction>/gi) ?? [];
+  const trades: SecForm4Trade[] = [];
+
+  for (const block of blocks) {
+    const code = (extractTagText(block, "transactionCode") ?? "").toUpperCase();
+    if (!code) continue;
+    const rawShares = extractTagText(block, "transactionShares");
+    const shares = rawShares ? Number(rawShares.replace(/,/g, "")) : NaN;
+    if (!Number.isFinite(shares) || shares <= 0) continue;
+
+    const rawPrice = extractTagText(block, "transactionPricePerShare");
+    const parsedPrice = rawPrice ? Number(rawPrice.replace(/,/g, "")) : NaN;
+    const priceUsd = Number.isFinite(parsedPrice) && parsedPrice > 0 ? round2(parsedPrice) : null;
+    const valueUsd = priceUsd != null ? Math.round(shares * priceUsd) : null;
+    const txDate = extractTagText(block, "transactionDate") ?? filingDate;
+
+    trades.push({
+      date: txDate,
+      insider_name: ownerName,
+      role,
+      code,
+      action: classifyForm4Code(code),
+      shares: Math.round(shares),
+      price_usd: priceUsd,
+      value_usd: valueUsd,
+      filing_url: filingUrl,
+    });
+  }
+
+  return trades;
+}
+
 /**
  * Pure parser for SEC EDGAR `submissions/CIK{10}.json` recent filings:
  * - Form 4 (insider ownership) & Form 144 (proposed restricted insider sales) within 90 days
+ * - Schedule 13D / 13G (>5% major holders & activist stakes) within 12 months
  * - NT 10-K / NT 10-Q (late filings), Form 25 / 25-NSE (delisting), and 8-K risk items within 12 months
+ * - Optional sampled Form 4 XML trades distinguishing true open-market buys (P) vs sales (S)
  */
 export function extractSecFilingsSignals(
   payload: SecSubmissionsPayload,
   referenceDateIso = new Date().toISOString().slice(0, 10),
+  options?: { cikPadded?: string; sampledForm4Trades?: SecForm4Trade[] },
 ): SecFilingsSignals {
   const recent = payload.filings?.recent;
   const forms = recent?.form ?? [];
   const dates = recent?.filingDate ?? [];
   const itemsList = recent?.items ?? [];
+  const accessions = recent?.accessionNumber ?? [];
+
+  const cikPadded = options?.cikPadded ?? (payload.cik ? String(payload.cik).padStart(10, "0") : null);
+  const cikInt = cikPadded ? String(Number(cikPadded)) : null;
+  const edgarCompanyUrl = cikPadded ? `https://www.sec.gov/edgar/browse/?CIK=${cikPadded}` : null;
 
   if (forms.length === 0 || dates.length === 0) {
     return {
@@ -293,9 +403,17 @@ export function extractSecFilingsSignals(
       latest_form4_date: null,
       latest_form144_date: null,
       frequent_insider_sale_signal: false,
+      open_market_buy_count_sampled: 0,
+      open_market_sell_count_sampled: 0,
+      open_market_buy_usd_sampled: 0,
+      open_market_sell_usd_sampled: 0,
+      cluster_buy_signal: false,
+      recent_form4_trades: [],
+      schedule_13d_13g_12m: [],
       late_filing_notices_12m: [],
       risk_8k_events_12m: [],
       has_compliance_red_flag: null,
+      edgar_company_url: edgarCompanyUrl,
       summary: "SEC submissions 無近期申報紀錄",
     };
   }
@@ -309,6 +427,7 @@ export function extractSecFilingsSignals(
   let latestForm144: string | null = null;
   const lateFilings: string[] = [];
   const risk8kEvents: SecRisk8kEvent[] = [];
+  const schedule13Filings: SecMajorHolderFiling[] = [];
   let severeRedFlag = false;
 
   const len = Math.min(forms.length, dates.length);
@@ -316,6 +435,7 @@ export function extractSecFilingsSignals(
     const form = (forms[i] ?? "").trim().toUpperCase();
     const date = (dates[i] ?? "").trim();
     const rawItems = itemsList[i] ?? "";
+    const acc = accessions[i];
     if (!date) continue;
 
     // 90-day insider tracking
@@ -329,9 +449,23 @@ export function extractSecFilingsSignals(
       }
     }
 
-    // 12-month compliance & material risk event tracking
+    // 12-month compliance, 13D/13G major holders & material risk events
     if (date >= cutoff365d) {
-      if (form === "NT 10-K" || form === "NT 10-Q" || form === "NT 20-F") {
+      if (/^(SC 13D|SCHEDULE 13D|SC 13G|SCHEDULE 13G)/i.test(form)) {
+        const is13d = form.includes("13D");
+        const filingUrl =
+          cikInt && acc
+            ? `https://www.sec.gov/Archives/edgar/data/${cikInt}/${acc.replace(/-/g, "")}/${acc}-index.htm`
+            : (edgarCompanyUrl ?? "https://www.sec.gov/edgar/searchedgar/companysearch");
+        if (schedule13Filings.length < 6) {
+          schedule13Filings.push({
+            date,
+            form,
+            kind: is13d ? "13D(激進/控制權)" : "13G(被動>5%大股東)",
+            filing_url: filingUrl,
+          });
+        }
+      } else if (form === "NT 10-K" || form === "NT 10-Q" || form === "NT 20-F") {
         lateFilings.push(`${date} ${form}`);
         severeRedFlag = true;
       } else if (form === "25" || form === "25-NSE") {
@@ -371,6 +505,20 @@ export function extractSecFilingsSignals(
     }
   }
 
+  // Summarize sampled Form 4 XML trades (prioritizing open-market P/S over RSU/option M/A/F)
+  const sampled = options?.sampledForm4Trades ?? [];
+  const openBuys = sampled.filter((t) => t.code === "P");
+  const openSells = sampled.filter((t) => t.code === "S");
+  const distinctBuyers = new Set(openBuys.map((t) => t.insider_name.toUpperCase()));
+  const clusterBuy = distinctBuyers.size >= 2;
+  const openBuyUsd = openBuys.reduce((s, t) => s + (t.value_usd ?? 0), 0);
+  const openSellUsd = openSells.reduce((s, t) => s + (t.value_usd ?? 0), 0);
+
+  const orderedTrades = [
+    ...sampled.filter((t) => t.code === "P" || t.code === "S"),
+    ...sampled.filter((t) => t.code !== "P" && t.code !== "S"),
+  ].slice(0, 8);
+
   const frequentInsiderSale = form144Count90d >= 3;
   const parts: string[] = [];
   if (severeRedFlag) {
@@ -378,10 +526,21 @@ export function extractSecFilingsSignals(
   } else {
     parts.push("🟢 近12月無遲交財報、財報重編或下市預警");
   }
+  if (clusterBuy) {
+    parts.push(`🟢 偵測到內部人公開市場群聚買進（${distinctBuyers.size} 位內部人買入 $${openBuyUsd.toLocaleString("en-US")}）`);
+  } else if (openBuys.length > 0) {
+    parts.push(`內部人抽樣見公開市場買進 ${openBuys.length} 筆`);
+  }
   if (frequentInsiderSale) {
     parts.push(`近90日出現 ${form144Count90d} 筆 Form 144 內部人預告售股（${form4Count90d} 筆 Form 4）`);
   } else {
     parts.push(`近90日 Form 4 申報 ${form4Count90d} 筆、Form 144 預告售股 ${form144Count90d} 筆`);
+  }
+  const has13d = schedule13Filings.some((f) => f.kind.startsWith("13D"));
+  if (has13d) {
+    parts.push("⚠️ 近12月出現 Schedule 13D 激進投資人申報");
+  } else if (schedule13Filings.length > 0) {
+    parts.push(`近12月有 ${schedule13Filings.length} 筆 13G 大股東申報`);
   }
 
   return {
@@ -391,20 +550,82 @@ export function extractSecFilingsSignals(
     latest_form4_date: latestForm4,
     latest_form144_date: latestForm144,
     frequent_insider_sale_signal: frequentInsiderSale,
+    open_market_buy_count_sampled: openBuys.length,
+    open_market_sell_count_sampled: openSells.length,
+    open_market_buy_usd_sampled: openBuyUsd,
+    open_market_sell_usd_sampled: openSellUsd,
+    cluster_buy_signal: clusterBuy,
+    recent_form4_trades: orderedTrades,
+    schedule_13d_13g_12m: schedule13Filings,
     late_filing_notices_12m: lateFilings.slice(0, 5),
     risk_8k_events_12m: risk8kEvents.slice(0, 8),
     has_compliance_red_flag: severeRedFlag,
+    edgar_company_url: edgarCompanyUrl,
     summary: parts.join("；"),
   };
 }
 
-export async function fetchUsSecFilingsSignals(cikPadded: string): Promise<SecFilingsSignals | null> {
+async function fetchSecTextSimple(url: string): Promise<string> {
+  const init: RequestInit & { cf?: { cacheTtl?: number; cacheEverything?: boolean } } = {
+    headers: { "User-Agent": SEC_USER_AGENT, Accept: "application/xml, text/xml, */*" },
+    signal: AbortSignal.timeout(SEC_TIMEOUT_MS),
+    cf: { cacheTtl: 86400, cacheEverything: true },
+  };
+  const res = await fetch(url, init);
+  if (!res.ok) throw new Error(`SEC XML HTTP ${res.status}`);
+  return res.text();
+}
+
+export async function fetchUsSecFilingsSignals(
+  cikPadded: string,
+  options?: { parseForm4Xml?: boolean },
+): Promise<SecFilingsSignals | null> {
   try {
     const submissions = await fetchSecJsonCached<SecSubmissionsPayload>(
       `https://data.sec.gov/submissions/CIK${cikPadded}.json`,
       21600, // 6h edge cache
     );
-    return extractSecFilingsSignals(submissions);
+
+    let sampledTrades: SecForm4Trade[] = [];
+    if (options?.parseForm4Xml) {
+      const recent = submissions.filings?.recent;
+      const forms = recent?.form ?? [];
+      const dates = recent?.filingDate ?? [];
+      const accessions = recent?.accessionNumber ?? [];
+      const docs = recent?.primaryDocument ?? [];
+      const cikInt = String(Number(cikPadded));
+
+      const targets: Array<{ url: string; indexUrl: string; date: string }> = [];
+      for (let i = 0; i < forms.length && targets.length < 5; i++) {
+        const f = (forms[i] ?? "").trim().toUpperCase();
+        if (f !== "4" && f !== "4/A") continue;
+        const acc = accessions[i];
+        const rawDoc = docs[i]?.split("/").pop();
+        const dt = dates[i] ?? "";
+        if (!acc || !rawDoc || !rawDoc.toLowerCase().endsWith(".xml")) continue;
+        const accClean = acc.replace(/-/g, "");
+        targets.push({
+          url: `https://www.sec.gov/Archives/edgar/data/${cikInt}/${accClean}/${rawDoc}`,
+          indexUrl: `https://www.sec.gov/Archives/edgar/data/${cikInt}/${accClean}/${acc}-index.htm`,
+          date: dt,
+        });
+      }
+
+      const xmlResults = await Promise.allSettled(
+        targets.map(async (t) => {
+          const xml = await fetchSecTextSimple(t.url);
+          return parseForm4Xml(xml, t.date, t.indexUrl);
+        }),
+      );
+      for (const r of xmlResults) {
+        if (r.status === "fulfilled") sampledTrades.push(...r.value);
+      }
+    }
+
+    return extractSecFilingsSignals(submissions, undefined, {
+      cikPadded,
+      sampledForm4Trades: sampledTrades,
+    });
   } catch {
     return null;
   }
@@ -641,7 +862,7 @@ export async function fetchUsSecFinancials(symbol: string): Promise<UsSecFinanci
         `https://data.sec.gov/api/xbrl/companyfacts/CIK${cikPadded}.json`,
         21600, // 6h edge cache
       ),
-      fetchUsSecFilingsSignals(cikPadded),
+      fetchUsSecFilingsSignals(cikPadded, { parseForm4Xml: true }),
     ]);
 
     return extractSecFinancials(facts, cikPadded, filingsSignals);

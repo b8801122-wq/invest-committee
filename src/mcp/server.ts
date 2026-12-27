@@ -10,21 +10,38 @@ import { fetchStockSnapshot, fetchTwseExtras, fetchYahooHistory } from "../domai
 import { analyzePortfolioAllocation } from "../domain/portfolio-opt.js";
 import { evaluateRiskRadar } from "../domain/risk-radar.js";
 import { routeSymbol } from "../domain/routing.js";
+import { fetchSuperinvestor13f } from "../domain/sec-13f.js";
 import { fetchTwMarketContext } from "../domain/tw-open-intel.js";
 
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.3.0",
+  version: "1.4.0",
   description:
-    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/TPEx/MIS ETF/TAIFEX/FinMind/SEC EDGAR & Yahoo consensus intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
+    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/TPEx/MIS ETF/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
+
+export const SERVER_INSTRUCTIONS = [
+  "Invest Committee MCP 為唯讀跨市場（台股 TWSE/TPEx、美股 US、港股 HK、A股 CN）投資委員會研究伺服器，所有工具皆不提供下單功能。",
+  "工具選擇規則：",
+  "- 多檔自選股健檢（2–15 檔）：優先一次呼叫 `batch_watchlist_check`，避免逐檔重複呼叫。",
+  "- 單股深度研究：先呼叫 `get_stock_snapshot`（支援台股中文全名、代碼與美股 Ticker）與 `calculate_technical_indicators`，再視需要呼叫 `evaluate_fundamentals`、`evaluate_risk_radar`、`generate_action_plan`。",
+  "- 台股大盤風控、外資台指期未平倉、休市日曆與即時 USD/TWD 匯率：呼叫 `get_tw_market_context`。",
+  "- 投資組合相關性、風險貢獻、HRP/ERC 配置與只買不賣定投再平衡：呼叫 `analyze_portfolio_allocation`。",
+  "- 追蹤巴菲特（Berkshire）、Bill Ackman、李錄等超級投資人最新 SEC 13F-HR 重倉與季變動：呼叫 `get_superinvestor_13f`。",
+  "- 台股當沖劇本評估：呼叫 `analyze_tw_daytrading`（處置股或不可當沖時嚴禁輸出進出場劇本）。",
+  "資料紀律與紅線：",
+  "- 所有數據須標註來源與基準日；缺漏欄位一律標示「未獲取」，嚴禁編造或猜測替代標的。",
+  "- 欄位尾碼 `_pct` 皆為百分比數值；台股法人買賣超為「股數」（1 張 = 1,000 股）；美股 SEC 13F 與財報金額為 USD。",
+  "- 回覆須以客觀研究口徑呈現，必附「僅供研究參考，非投資建議，下單與盈虧自負」免責聲明。",
+].join("\n");
 
 export const TOOL_NAMES = [
   "get_stock_snapshot",
   "batch_watchlist_check",
   "get_tw_market_context",
+  "get_superinvestor_13f",
   "analyze_portfolio_allocation",
   "calculate_technical_indicators",
   "evaluate_fundamentals",
@@ -328,6 +345,32 @@ const SnapshotOutputSchema = z.object({
           latest_form4_date: z.string().nullable(),
           latest_form144_date: z.string().nullable(),
           frequent_insider_sale_signal: z.boolean(),
+          open_market_buy_count_sampled: z.number(),
+          open_market_sell_count_sampled: z.number(),
+          open_market_buy_usd_sampled: z.number(),
+          open_market_sell_usd_sampled: z.number(),
+          cluster_buy_signal: z.boolean(),
+          recent_form4_trades: z.array(
+            z.object({
+              date: z.string(),
+              insider_name: z.string(),
+              role: z.string(),
+              code: z.string(),
+              action: z.enum(["公開市場買進", "公開市場賣出", "選擇權/RSU", "其他"]),
+              shares: z.number(),
+              price_usd: z.number().nullable(),
+              value_usd: z.number().nullable(),
+              filing_url: z.string(),
+            }),
+          ),
+          schedule_13d_13g_12m: z.array(
+            z.object({
+              date: z.string(),
+              form: z.string(),
+              kind: z.enum(["13D(激進/控制權)", "13G(被動>5%大股東)"]),
+              filing_url: z.string(),
+            }),
+          ),
           late_filing_notices_12m: z.array(z.string()),
           risk_8k_events_12m: z.array(
             z.object({
@@ -338,6 +381,7 @@ const SnapshotOutputSchema = z.object({
             }),
           ),
           has_compliance_red_flag: z.boolean().nullable(),
+          edgar_company_url: z.string().nullable(),
           summary: z.string(),
         })
         .nullable(),
@@ -944,13 +988,18 @@ export interface ServerRuntimeOptions {
  * Factory creating a fresh stateless McpServer instance per Streamable HTTP request.
  */
 export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}): McpServer {
-  const server = new McpServer({
-    name: SERVER_INFO.name,
-    title: SERVER_INFO.title,
-    version: SERVER_INFO.version,
-    description: SERVER_INFO.description,
-    websiteUrl: SERVER_INFO.websiteUrl,
-  });
+  const server = new McpServer(
+    {
+      name: SERVER_INFO.name,
+      title: SERVER_INFO.title,
+      version: SERVER_INFO.version,
+      description: SERVER_INFO.description,
+      websiteUrl: SERVER_INFO.websiteUrl,
+    },
+    {
+      instructions: SERVER_INSTRUCTIONS,
+    },
+  );
 
   // 1. get_stock_snapshot
   server.registerTool(
@@ -1425,6 +1474,86 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     },
     withToolTelemetry("get_tw_market_context", async () => {
       const result = await fetchTwMarketContext();
+      return toToolResult(result as unknown as Record<string, unknown>);
+    }),
+  );
+
+  // 11. get_superinvestor_13f
+  const Holding13fRowSchema = z.object({
+    issuer: z.string(),
+    cusip: z.string(),
+    put_call: z.enum(["PUT", "CALL"]).nullable(),
+    value_usd: z.number(),
+    shares: z.number(),
+    weight_pct: z.number(),
+    qoq_action: z.enum(["新進", "加碼", "減碼", "維持", "未比較"]),
+    qoq_shares_change_pct: z.number().nullable(),
+    prev_shares: z.number().nullable(),
+  });
+
+  server.registerTool(
+    "get_superinvestor_13f",
+    {
+      title: "Superinvestor SEC 13F-HR Tracker",
+      description:
+        "查詢巴菲特(Berkshire)、Bill Ackman、李錄、橋水等超級投資人或任意 SEC CIK 最新 13F-HR 重倉與季變動（新進/加碼/減碼/清倉）。",
+      inputSchema: z.object({
+        investor: z
+          .string()
+          .optional()
+          .describe("機構或經理人中英文名（如 巴菲特、berkshire、ackman、李錄、list）或 10 位數 SEC CIK"),
+        top_n: z.number().int().min(1).max(30).optional().describe("回傳前 N 大持倉，預設 15"),
+        issuer_filter: z
+          .string()
+          .optional()
+          .describe("可選：篩選特定公司名稱或 CUSIP（如 APPLE、OCCIDENTAL）"),
+      }),
+      outputSchema: z.object({
+        status: z.enum(["ok", "directory", "not_found", "error"]),
+        investor: z
+          .object({
+            cik: z.string(),
+            fund_name: z.string(),
+            manager: z.string().nullable(),
+            style: z.string().nullable(),
+          })
+          .nullable(),
+        latest_report_date: z.string().nullable(),
+        latest_filing_date: z.string().nullable(),
+        previous_report_date: z.string().nullable(),
+        total_value_usd: z.number().nullable(),
+        total_positions_count: z.number(),
+        top_holdings: z.array(Holding13fRowSchema),
+        notable_new_or_added: z.array(Holding13fRowSchema),
+        notable_trimmed: z.array(Holding13fRowSchema),
+        exited_positions: z.array(
+          z.object({
+            issuer: z.string(),
+            cusip: z.string(),
+            put_call: z.enum(["PUT", "CALL"]).nullable(),
+            prev_value_usd: z.number(),
+            prev_shares: z.number(),
+          }),
+        ),
+        curated_directory: z.array(
+          z.object({
+            key: z.string(),
+            cik: z.string(),
+            fund_name: z.string(),
+            manager: z.string(),
+            style: z.string(),
+          }),
+        ),
+        edgar_filing_url: z.string().nullable(),
+        note: z.string().nullable(),
+        data_sources: z.array(z.string()),
+        disclaimer: z.string(),
+        fetch_time_utc: z.string(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    withToolTelemetry("get_superinvestor_13f", async ({ investor, top_n, issuer_filter }) => {
+      const result = await fetchSuperinvestor13f({ investor, top_n, issuer_filter });
       return toToolResult(result as unknown as Record<string, unknown>);
     }),
   );

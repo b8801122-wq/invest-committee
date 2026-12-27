@@ -218,9 +218,14 @@ describe("Cloudflare Worker Streamable HTTP MCP endpoint", () => {
       },
     });
     const initJson = await parseMcpResponse(initRes);
-    const serverInfo = (initJson.result as { serverInfo: Record<string, unknown> }).serverInfo;
-    expect(serverInfo.title).toContain("Invest Committee");
-    expect(serverInfo.websiteUrl).toContain("github.com");
+    const initResult = initJson.result as {
+      serverInfo: Record<string, unknown>;
+      instructions?: string;
+    };
+    expect(initResult.serverInfo.title).toContain("Invest Committee");
+    expect(initResult.serverInfo.websiteUrl).toContain("github.com");
+    expect(initResult.instructions).toContain("batch_watchlist_check");
+    expect(initResult.instructions).toContain("get_superinvestor_13f");
 
     const listPromptsRes = await postMcp({
       jsonrpc: "2.0",
