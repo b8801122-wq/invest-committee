@@ -7,6 +7,8 @@
  * so ticker directory and audited filing JSONs are cached efficiently at the edge.
  */
 
+import { fetchJsonUnifiedCached } from "./edge-cache.js";
+
 const SEC_TIMEOUT_MS = 8000;
 const SEC_USER_AGENT = "invest-committee-mcp/1.0 (contact@invest-committee.dev)";
 
@@ -775,48 +777,11 @@ export function extractSecFinancials(
 }
 
 async function fetchSecJsonCached<T>(url: string, cacheTtlSec: number): Promise<T> {
-  const cfCache =
-    typeof caches !== "undefined" && "default" in caches
-      ? (caches as unknown as { default: Cache }).default
-      : null;
-
-  const cacheKey = new Request(url, { method: "GET" });
-  if (cfCache) {
-    const cached = await cfCache.match(cacheKey);
-    if (cached) {
-      return (await cached.json()) as T;
-    }
-  }
-
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": SEC_USER_AGENT,
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(SEC_TIMEOUT_MS),
+  return fetchJsonUnifiedCached<T>(url, {
+    ttlSec: cacheTtlSec,
+    timeoutMs: SEC_TIMEOUT_MS,
+    headers: { "User-Agent": SEC_USER_AGENT },
   });
-  if (!response.ok) {
-    throw new Error(`SEC EDGAR HTTP ${response.status}`);
-  }
-
-  const text = await response.text();
-  const parsed = JSON.parse(text) as T;
-
-  if (cfCache) {
-    const toCache = new Response(text, {
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": `public, max-age=${cacheTtlSec}`,
-      },
-    });
-    try {
-      await cfCache.put(cacheKey, toCache);
-    } catch {
-      // Ignore cache write errors
-    }
-  }
-
-  return parsed;
 }
 
 type SecTickersMap = Record<string, { cik_str: number; ticker: string; title: string }>;

@@ -46,6 +46,23 @@ function parseRateLimitRpm(raw?: string): number {
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_RATE_LIMIT_RPM;
 }
 
+export function constantTimeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function isAuthorizedBearer(request: Request, expectedApiKey: string): boolean {
+  const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+  if (!authHeader.toLowerCase().startsWith("bearer ")) return false;
+  const provided = authHeader.slice(7).trim();
+  if (!provided) return false;
+  return constantTimeEqual(provided, expectedApiKey);
+}
+
 function getClientIp(request: Request): string {
   const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
   if (cfIp) return cfIp;
@@ -97,6 +114,8 @@ export async function handleWorkerRequest(
   const start = Date.now();
   const envMap = env as Record<string, string | undefined>;
   const rateLimitRpm = parseRateLimitRpm(envMap.RATE_LIMIT_RPM);
+  const configuredApiKey = envMap.MCP_API_KEY?.trim() || "";
+  const authMode = configuredApiKey ? "bearer" : "none";
 
   try {
     // Health & service metadata endpoints
@@ -112,7 +131,7 @@ export async function handleWorkerRequest(
           version: SERVER_INFO.version,
           transport: "streamable-http",
           mcp_endpoint: "/mcp",
-          auth_mode: "none",
+          auth_mode: authMode,
           rate_limit_rpm: rateLimitRpm,
           tools_count: TOOL_NAMES.length,
           tools: TOOL_NAMES,
@@ -124,8 +143,32 @@ export async function handleWorkerRequest(
     }
 
     // Streamable HTTP MCP endpoint (/mcp)
-    // Future auth middleware (Bearer token or OAuthResourceServer) can be attached directly here.
     if (url.pathname === "/mcp") {
+      // Optional Bearer token guard: active only when MCP_API_KEY Worker secret is configured
+      if (request.method !== "OPTIONS" && configuredApiKey) {
+        if (!isAuthorizedBearer(request, configuredApiKey)) {
+          console.warn(
+            JSON.stringify({
+              event: "mcp_unauthorized",
+              method: request.method,
+              path: url.pathname,
+            }),
+          );
+          return jsonResponse(
+            {
+              jsonrpc: "2.0",
+              error: {
+                code: -32001,
+                message: "Unauthorized: valid Authorization: Bearer <token> header required.",
+              },
+              id: null,
+            },
+            401,
+            { "WWW-Authenticate": 'Bearer realm="invest-committee-mcp"' },
+          );
+        }
+      }
+
       // Apply per-IP rate limiting to non-preflight MCP requests
       let rateHeaders: Record<string, string> = {};
       if (request.method !== "OPTIONS" && rateLimitRpm > 0) {

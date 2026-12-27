@@ -8,6 +8,7 @@
  * A 10-stock mixed TW+US watchlist uses ~20–22 subrequests total and executes concurrently.
  */
 
+import { fetchJsonUnifiedCached } from "./edge-cache.js";
 import { fetchFinMindOtcFallback } from "./finmind.js";
 import { performTechnicalAnalysis } from "./indicators.js";
 import { fetchYahooHistory } from "./market-data.js";
@@ -43,6 +44,7 @@ const USER_AGENT = "invest-committee-mcp/1.0 (contact@invest-committee.dev)";
 const MANDATORY_DISCLAIMER = "僅供研究參考，非投資建議，下單與盈虧自負。";
 const MAX_BATCH_QUOTE_SUMMARIES_US_ONLY = 12;
 const MAX_BATCH_QUOTE_SUMMARIES_MIXED = 8;
+const SAFE_SUBREQUEST_BUDGET = 44; // Leaves 6-subrequest headroom below Workers Free Plan's 50 limit
 
 export interface WatchlistItemInput {
   symbol: string;
@@ -260,43 +262,45 @@ export function evaluateHoldingStatus(params: {
 }
 
 async function fetchJsonEdgeCached<T>(url: string, ttlSec: number): Promise<T> {
-  const cfCache =
-    typeof caches !== "undefined" && "default" in caches
-      ? (caches as unknown as { default: Cache }).default
-      : null;
-  const cacheKey = new Request(url, { method: "GET" });
-
-  if (cfCache) {
-    const cached = await cfCache.match(cacheKey);
-    if (cached) return (await cached.json()) as T;
-  }
-
-  const response = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  return fetchJsonUnifiedCached<T>(url, {
+    ttlSec,
+    timeoutMs: FETCH_TIMEOUT_MS,
+    headers: { "User-Agent": USER_AGENT },
   });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
-  }
-  const text = await response.text();
-  const parsed = JSON.parse(text) as T;
+}
 
-  if (cfCache) {
-    try {
-      await cfCache.put(
-        cacheKey,
-        new Response(text, {
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": `public, max-age=${ttlSec}`,
-          },
-        }),
-      );
-    } catch {
-      // Ignore cache put errors
-    }
-  }
-  return parsed;
+export interface BatchSubrequestBudgetInput {
+  resolvedCount: number;
+  hasTw: boolean;
+  hasUs: boolean;
+  sharedTwDatesCount: number;
+  usEquityCount: number;
+  hasTwEtf: boolean;
+  hasTwEquity: boolean;
+  hasTwFh: boolean;
+  hasTwOtcCandidate: boolean;
+}
+
+/**
+ * Dynamically caps Yahoo v10 `quoteSummary` calls so even a cold-start 15-stock
+ * mixed TW+US batch stays safely within Cloudflare Workers Free Plan's 50-subrequest limit.
+ */
+export function computeBatchQuoteSummaryCap(input: BatchSubrequestBudgetInput): number {
+  let reserved = input.resolvedCount; // Phase 1 Yahoo v8 chart calls
+  if (input.hasTw) reserved += 4; // BWIBBU_ALL, t187ap05_L, punish, notice
+  if (input.hasUs) reserved += 1; // SEC company_tickers.json
+  reserved += input.sharedTwDatesCount; // TWSE T86 dates (0..5)
+  reserved += input.usEquityCount * 2; // SEC companyfacts + submissions per US equity
+  if (input.hasTw) reserved += 2; // TWSE MIS session cookie + batch getStockInfo.jsp
+  if (input.hasTwEtf) reserved += 2; // MIS all_etf.txt + ETFRank
+  if (input.hasTwEquity) reserved += 5; // 4 governance tables + MI_MARGN
+  if (input.hasTwFh) reserved += 2; // FH income + balance sheet
+  if (input.hasTwOtcCandidate) reserved += 3; // TPEx peratio + disposal + warning
+
+  const yahooAuthOverhead = 2; // cookie + crumb on cold start
+  const remaining = SAFE_SUBREQUEST_BUDGET - reserved - yahooAuthOverhead;
+  const baseCap = input.hasTw ? MAX_BATCH_QUOTE_SUMMARIES_MIXED : MAX_BATCH_QUOTE_SUMMARIES_US_ONLY;
+  return Math.max(0, Math.min(baseCap, remaining));
 }
 
 function indexByCode(rows: GenericRecord[]): Map<string, GenericRecord> {
@@ -322,19 +326,19 @@ interface SharedTwTables {
 async function fetchSharedTwTables(): Promise<SharedTwTables> {
   const sources: string[] = [];
   const [bwRes, revRes, punRes, notRes] = await Promise.allSettled([
-    fetchJsonEdgeCached<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL",
       3600,
     ),
-    fetchJsonEdgeCached<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/opendata/t187ap05_L",
       3600,
     ),
-    fetchJsonEdgeCached<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/announcement/punish",
       1800,
     ),
-    fetchJsonEdgeCached<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/announcement/notice",
       1800,
     ),
@@ -465,9 +469,20 @@ export async function runBatchWatchlistCheck(
     }
   });
 
-  // Select up to budget cap symbols for Yahoo v10 quoteSummary
+  // Select up to dynamic budget cap symbols for Yahoo v10 quoteSummary
   // (prioritize non-TW stocks & ETFs first to stay safely inside Workers 50-subrequest budget)
-  const summaryCap = hasTw ? MAX_BATCH_QUOTE_SUMMARIES_MIXED : MAX_BATCH_QUOTE_SUMMARIES_US_ONLY;
+  const resolvedCount = routedItems.filter((r) => r.route.status === "resolved").length;
+  const summaryCap = computeBatchQuoteSummaryCap({
+    resolvedCount,
+    hasTw,
+    hasUs,
+    sharedTwDatesCount: sharedTwDates.length,
+    usEquityCount: usEquityCiks.size,
+    hasTwEtf,
+    hasTwEquity,
+    hasTwFh,
+    hasTwOtcCandidate,
+  });
   const quoteSummaryCandidates: Array<{ idx: number; symbol: string; currentPrice: number | null; priority: number }> = [];
   routedItems.forEach(({ route }, idx) => {
     const y = yahooResults[idx]?.data;

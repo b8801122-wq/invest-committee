@@ -1,6 +1,6 @@
 {
   "name": "invest-committee-mcp",
-  "version": "1.0.0",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "description": "Cloudflare Workers remote MCP server (Streamable HTTP) for invest-committee institutional-grade stock research",

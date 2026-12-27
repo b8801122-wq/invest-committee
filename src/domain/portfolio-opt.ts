@@ -18,17 +18,21 @@ import { routeSymbol, type MarketCode } from "./routing.js";
 const TRADING_DAYS_PER_YEAR = 252;
 const MANDATORY_DISCLAIMER = "僅供研究參考，非投資建議，下單與盈虧自負。";
 
+export type PortfolioCurrency = "TWD" | "USD" | "HKD" | "CNY";
+
 export interface PortfolioAssetInput {
   symbol: string;
   market?: MarketCode;
-  current_value?: number; // Current holding value in common base currency
-  shares?: number; // Optional share count (used if current_value omitted & single currency)
+  currency?: PortfolioCurrency; // Optional currency of current_value (auto-inferred for shares)
+  current_value?: number; // Current holding value (in base_currency or asset.currency)
+  shares?: number; // Optional share count (auto-converted when mixed currencies + FX available)
   target_weight_pct?: number; // Optional target allocation weight (0-100)
   role_note?: string;
 }
 
 export interface PortfolioAnalysisInput {
   assets: PortfolioAssetInput[];
+  base_currency?: "TWD" | "USD"; // Target reporting & rebalancing currency for mixed TW/US portfolios
   range?: "6mo" | "1y" | "2y";
   risk_free_rate_pct?: number; // Annual risk-free rate %, default 4.0
   new_cash_to_invest?: number; // Optional new DCA contribution for buy-only rebalancing
@@ -60,8 +64,10 @@ export interface PortfolioMetrics {
 export interface AssetAllocationRow {
   symbol: string;
   market: MarketCode;
+  currency: string | null;
   role_note: string | null;
   latest_price: number;
+  latest_price_base: number | null;
   annualized_return_pct: number;
   annualized_volatility_pct: number;
   current_weight_pct: number;
@@ -84,9 +90,16 @@ export interface RebalanceActionRow {
   note: string;
 }
 
+export interface PortfolioFxContext {
+  base_currency: string;
+  rates_to_base: Record<string, number>;
+  note: string;
+}
+
 export interface PortfolioAnalysisResult {
   status: "ok" | "error";
   error_note: string | null;
+  fx_context: PortfolioFxContext | null;
   window: {
     range: string;
     aligned_trading_days: number;
@@ -134,6 +147,48 @@ export interface PortfolioAnalysisResult {
   data_sources: string[];
   disclaimer: string;
   fetch_time_utc: string;
+}
+
+export function normalizeAssetCurrency(
+  rawCurrency: string | null | undefined,
+  market: MarketCode,
+): PortfolioCurrency {
+  const upper = rawCurrency?.trim().toUpperCase();
+  if (upper === "TWD" || upper === "NTD") return "TWD";
+  if (upper === "USD") return "USD";
+  if (upper === "HKD") return "HKD";
+  if (upper === "CNY" || upper === "RMB") return "CNY";
+  if (market === "TW") return "TWD";
+  if (market === "HK") return "HKD";
+  if (market === "CN") return "CNY";
+  return "USD";
+}
+
+/**
+ * Computes multiplier to convert 1 unit of `fromCurrency` into `baseCurrency`,
+ * given Yahoo-style USD-quoted rates (units of currency per 1 USD, e.g. `{ TWD: 32.5 }`).
+ */
+export function computeFxRateToBase(
+  fromCurrency: string,
+  baseCurrency: string,
+  usdPerUnitMap: Record<string, number>,
+): number | null {
+  const from = fromCurrency.toUpperCase();
+  const base = baseCurrency.toUpperCase();
+  if (from === base) return 1;
+  const fromPerUsd = from === "USD" ? 1 : usdPerUnitMap[from];
+  const basePerUsd = base === "USD" ? 1 : usdPerUnitMap[base];
+  if (
+    fromPerUsd == null ||
+    basePerUsd == null ||
+    !Number.isFinite(fromPerUsd) ||
+    !Number.isFinite(basePerUsd) ||
+    fromPerUsd <= 0 ||
+    basePerUsd <= 0
+  ) {
+    return null;
+  }
+  return Math.round((basePerUsd / fromPerUsd) * 1_000_000) / 1_000_000;
 }
 
 function round2(n: number): number {
@@ -657,6 +712,7 @@ export async function analyzePortfolioAllocation(
     return {
       status: "error",
       error_note: "組合配置分析至少需要 2 檔標的。",
+      fx_context: null,
       window: {
         range,
         aligned_trading_days: 0,
@@ -688,6 +744,7 @@ export async function analyzePortfolioAllocation(
     return {
       status: "error",
       error_note: `以下代碼無法判定市場，請確認後重試：${ambiguous.map((a) => a.input.symbol).join(", ")}`,
+      fx_context: null,
       window: {
         range,
         aligned_trading_days: 0,
@@ -720,6 +777,7 @@ export async function analyzePortfolioAllocation(
     return {
       status: "error",
       error_note: `以下標的無法取得歷史行情：${failed.map((f) => `${f.symbol}(${f.yahoo.errors.join("/")})`).join("；")}`,
+      fx_context: null,
       window: {
         range,
         aligned_trading_days: 0,
@@ -746,7 +804,7 @@ export async function analyzePortfolioAllocation(
     return {
       symbol: r.route.normalizedCode,
       market: r.route.market!,
-      currency: y.currency,
+      currency: normalizeAssetCurrency(y.currency, r.route.market!),
       bars: y.historical,
     };
   });
@@ -756,6 +814,7 @@ export async function analyzePortfolioAllocation(
     return {
       status: "error",
       error_note: `共同交易日僅 ${dates.length} 天（不足 20 天），無法可靠計算相關性與共變異數矩陣。`,
+      fx_context: null,
       window: {
         range,
         aligned_trading_days: dates.length,
@@ -780,11 +839,102 @@ export async function analyzePortfolioAllocation(
     warnings.push("跨市場假期差異較大，已採前值填補（forward_fill）對齊共同日曆。");
   }
 
-  const currencies = new Set(aligned.map((a) => a.currency).filter(Boolean));
-  const mixedCurrencies = currencies.size > 1;
-  if (mixedCurrencies) {
+  const assetNativeCurrencies = aligned.map((a) => normalizeAssetCurrency(a.currency, a.market));
+  const uniqueCurrencies = new Set(assetNativeCurrencies);
+  const mixedCurrencies = uniqueCurrencies.size > 1;
+  const hasExplicitAssetCurrency = input.assets.some((a) => a.currency != null);
+  const allHaveCurrentVal = input.assets.every(
+    (a) => a.current_value != null && a.current_value >= 0,
+  );
+  const allHaveShares = input.assets.every((a) => a.shares != null && a.shares >= 0);
+  const allHaveTarget = input.assets.every(
+    (a) => a.target_weight_pct != null && a.target_weight_pct >= 0,
+  );
+
+  // 2b. Optional / automatic multi-currency FX resolution (TWD=X / HKD=X / CNY=X)
+  const dataSources = ["Yahoo Finance v8 (historical daily closes)"];
+  const targetBaseCurrency: PortfolioCurrency | null =
+    input.base_currency ??
+    (mixedCurrencies
+      ? uniqueCurrencies.has("TWD")
+        ? "TWD"
+        : "USD"
+      : (assetNativeCurrencies[0] ?? null));
+
+  const currenciesNeedingFx = new Set<PortfolioCurrency>();
+  if (targetBaseCurrency && (mixedCurrencies || input.base_currency || hasExplicitAssetCurrency)) {
+    if (targetBaseCurrency !== "USD") currenciesNeedingFx.add(targetBaseCurrency);
+    for (const c of assetNativeCurrencies) {
+      if (c !== "USD" && c !== targetBaseCurrency) currenciesNeedingFx.add(c);
+    }
+    for (const a of input.assets) {
+      if (a.currency && a.currency !== "USD" && a.currency !== targetBaseCurrency) {
+        currenciesNeedingFx.add(a.currency);
+      }
+    }
+  }
+
+  const usdPerUnitMap: Record<string, number> = { USD: 1 };
+  const fxEntries = [...currenciesNeedingFx];
+  if (fxEntries.length > 0 && (mixedCurrencies || Boolean(input.base_currency) || hasExplicitAssetCurrency)) {
+    const fxFetched = await Promise.all(
+      fxEntries.map(async (ccy) => {
+        const res = await fetchYahooHistory([`${ccy}=X`], "3mo").catch(() => ({
+          data: null,
+          errors: [],
+        }));
+        return { ccy, rate: res.data?.current_price ?? null };
+      }),
+    );
+    for (const item of fxFetched) {
+      if (item.rate != null && item.rate > 0) {
+        usdPerUnitMap[item.ccy] = item.rate;
+      }
+    }
+    if (Object.keys(usdPerUnitMap).length > 1) {
+      dataSources.push("Yahoo Finance v8 (即時匯率 FX)");
+    }
+  }
+
+  const ratesToBase: Record<string, number> = {};
+  let fxReadyForAllNative = true;
+  const latestPricesBase: number[] = aligned.map((a, i) => {
+    const nativeCcy = assetNativeCurrencies[i]!;
+    if (!targetBaseCurrency || nativeCcy === targetBaseCurrency) {
+      if (targetBaseCurrency) ratesToBase[nativeCcy] = 1;
+      return round2(a.latest_price);
+    }
+    const rate = computeFxRateToBase(nativeCcy, targetBaseCurrency, usdPerUnitMap);
+    if (rate == null) {
+      fxReadyForAllNative = false;
+      return round2(a.latest_price);
+    }
+    ratesToBase[nativeCcy] = rate;
+    return round2(a.latest_price * rate);
+  });
+
+  let fxContext: PortfolioFxContext | null = null;
+  if (targetBaseCurrency && (mixedCurrencies || input.base_currency || hasExplicitAssetCurrency)) {
+    const ratePairs = Object.entries(ratesToBase)
+      .filter(([k]) => k !== targetBaseCurrency)
+      .map(([k, v]) => `1 ${k} ≈ ${Number(v.toFixed(4))} ${targetBaseCurrency}`);
+    fxContext = {
+      base_currency: targetBaseCurrency,
+      rates_to_base: ratesToBase,
+      note:
+        ratePairs.length > 0
+          ? `已按即時匯率換算至基準幣別 ${targetBaseCurrency}（${ratePairs.join("；")}）；歷史報酬率與相關係數仍採原幣別口徑。`
+          : `基準幣別為 ${targetBaseCurrency}。`,
+    };
+  }
+
+  if (mixedCurrencies && !fxReadyForAllNative) {
     warnings.push(
-      `組合包含多幣別（${[...currencies].join("/")}），報酬率以原幣別計算（未含匯率波動）；使用再平衡金額時請以同一基準幣別輸入 current_value。`,
+      `組合包含多幣別（${[...uniqueCurrencies].join("/")}），部分匯率暫未取得；使用再平衡金額時請確認同一基準幣別。`,
+    );
+  } else if (mixedCurrencies) {
+    warnings.push(
+      `組合包含多幣別（${[...uniqueCurrencies].join("/")}），市值與再平衡已換算為 ${targetBaseCurrency}；歷史波動與相關係數採原幣別日報酬計算。`,
     );
   }
 
@@ -796,27 +946,33 @@ export async function analyzePortfolioAllocation(
   const hrpRes = computeHrpWeights(covAnnual, corr);
   const ercWeights = computeErcWeights(covAnnual);
 
-  // 4. Resolve current weights & current values
-  const allHaveCurrentVal = input.assets.every(
-    (a) => a.current_value != null && a.current_value >= 0,
-  );
-  const allHaveShares = input.assets.every((a) => a.shares != null && a.shares >= 0);
-  const allHaveTarget = input.assets.every(
-    (a) => a.target_weight_pct != null && a.target_weight_pct >= 0,
-  );
-
+  // 4. Resolve current weights & current values (with multi-currency conversion)
   let weightBasis: "current_value" | "shares_x_price" | "target_weights" | "equal_weight";
   let currentValues: number[] | null = null;
   let currentWeights: number[];
 
   if (allHaveCurrentVal && input.assets.some((a) => (a.current_value ?? 0) > 0)) {
     weightBasis = "current_value";
-    currentValues = input.assets.map((a) => a.current_value!);
+    currentValues = input.assets.map((a) => {
+      const val = a.current_value!;
+      if (a.currency && targetBaseCurrency && a.currency !== targetBaseCurrency) {
+        const rate = computeFxRateToBase(a.currency, targetBaseCurrency, usdPerUnitMap);
+        if (rate != null) {
+          ratesToBase[a.currency] = rate;
+          return round2(val * rate);
+        }
+      }
+      return val;
+    });
     const totalVal = currentValues.reduce((a, b) => a + b, 0);
     currentWeights = currentValues.map((v) => v / totalVal);
-  } else if (allHaveShares && !mixedCurrencies && input.assets.some((a) => (a.shares ?? 0) > 0)) {
+  } else if (
+    allHaveShares &&
+    (!mixedCurrencies || fxReadyForAllNative) &&
+    input.assets.some((a) => (a.shares ?? 0) > 0)
+  ) {
     weightBasis = "shares_x_price";
-    currentValues = input.assets.map((a, i) => a.shares! * aligned[i]!.latest_price);
+    currentValues = input.assets.map((a, i) => round2(a.shares! * latestPricesBase[i]!));
     const totalVal = currentValues.reduce((a, b) => a + b, 0);
     currentWeights = currentValues.map((v) => v / totalVal);
   } else if (allHaveTarget && input.assets.some((a) => (a.target_weight_pct ?? 0) > 0)) {
@@ -893,8 +1049,10 @@ export async function analyzePortfolioAllocation(
     return {
       symbol: a.symbol,
       market: a.market,
+      currency: assetNativeCurrencies[i] ?? null,
       role_note: input.assets[i]!.role_note ?? null,
       latest_price: a.latest_price,
+      latest_price_base: fxReadyForAllNative ? latestPricesBase[i]! : null,
       annualized_return_pct: round2(annRet),
       annualized_volatility_pct: round2(volsAnnual[i]! * 100),
       current_weight_pct: currPct,
@@ -907,7 +1065,7 @@ export async function analyzePortfolioAllocation(
     };
   });
 
-  // 8. Rebalancing Plan
+  // 8. Rebalancing Plan (uses base-currency converted prices when FX available)
   const optChoice = input.optimization_target ?? (explicitTargets ? "target_weights" : "hrp");
   let chosenTargets: number[];
   let targetSource: string;
@@ -931,7 +1089,7 @@ export async function analyzePortfolioAllocation(
   const rebalancingPlan = computeRebalancingPlan({
     symbols,
     markets: aligned.map((a) => a.market),
-    prices: aligned.map((a) => a.latest_price),
+    prices: fxReadyForAllNative ? latestPricesBase : aligned.map((a) => a.latest_price),
     currentValues,
     currentWeights,
     targetWeights: chosenTargets,
@@ -952,6 +1110,7 @@ export async function analyzePortfolioAllocation(
   return {
     status: "ok",
     error_note: null,
+    fx_context: fxContext,
     window: {
       range,
       aligned_trading_days: dates.length,
@@ -989,7 +1148,7 @@ export async function analyzePortfolioAllocation(
     assets: assetRows,
     rebalancing_plan: rebalancingPlan,
     warnings,
-    data_sources: ["Yahoo Finance v8 (historical daily closes)"],
+    data_sources: dataSources,
     disclaimer: MANDATORY_DISCLAIMER,
     fetch_time_utc: nowIso,
   };

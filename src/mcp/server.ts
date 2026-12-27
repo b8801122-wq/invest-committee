@@ -17,9 +17,9 @@ import { fetchTwMisRealtimeQuotes } from "../domain/tw-realtime.js";
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.6.0",
+  version: "1.7.0",
   description:
-    "Multi-market institutional stock research MCP server: TWSE MIS zero-delay quotes & 5-level spread, Google News zh-TW RSS, adjusted technicals, TWSE/TPEx/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, HRP & buy-only DCA rebalancing.",
+    "Multi-market institutional stock research MCP server: TWSE MIS zero-delay quotes & 5-level spread, Google News zh-TW RSS, adjusted technicals, TWSE/TPEx/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, multi-currency HRP & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
 
@@ -973,6 +973,13 @@ const PortfolioMetricsSchema = z.object({
 const PortfolioAnalysisOutputSchema = z.object({
   status: z.enum(["ok", "error"]),
   error_note: z.string().nullable(),
+  fx_context: z
+    .object({
+      base_currency: z.string(),
+      rates_to_base: z.record(z.string(), z.number()),
+      note: z.string(),
+    })
+    .nullable(),
   window: z.object({
     range: z.string(),
     aligned_trading_days: z.number(),
@@ -1020,8 +1027,10 @@ const PortfolioAnalysisOutputSchema = z.object({
     z.object({
       symbol: z.string(),
       market: MarketEnum,
+      currency: z.string().nullable(),
       role_note: z.string().nullable(),
       latest_price: z.number(),
+      latest_price_base: z.number().nullable(),
       annualized_return_pct: z.number(),
       annualized_volatility_pct: z.number(),
       current_weight_pct: z.number(),
@@ -1088,7 +1097,7 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     {
       title: "Stock Snapshot & Market Routing",
       description:
-        "路由台/美/港/A股並抓行情、台股財報/5年PE分位/配息/融資券/上市櫃法人(FinMind)，以及美股SEC財報/內部人/合規。",
+        "路由台/美/港/A股並抓即時報價/五檔價差/繁中新聞、台股財報/配息/融資券/法人，及美股SEC財報/內部人/合規。",
       inputSchema: z.object({
         symbol: z.string().min(1).describe("股票代碼或常見簡稱（如 2330、台積電、6488.TWO、NVDA、0700.HK）"),
         market: MarketEnum.optional().describe("可選市場提示（TW/US/HK/CN），用於排除撞號"),
@@ -1147,15 +1156,19 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     {
       title: "Portfolio Allocation, HRP & Rebalancing",
       description:
-        "計算投資組合相關係數矩陣、夏普值/最大回撤/風險貢獻、HRP階層風險平價與只買不賣定投再平衡。",
+        "計算跨幣別投資組合相關係數矩陣、夏普值/最大回撤/風險貢獻、HRP階層風險平價與自動換匯只買不賣定投再平衡。",
       inputSchema: z.object({
         assets: z
           .array(
             z.object({
               symbol: z.string().min(1).describe("股票或ETF代碼（如 SCHG、BRK.B、IAUM、0050、2881）"),
               market: MarketEnum.optional(),
-              current_value: z.number().nonnegative().optional().describe("目前持有市值（同幣別，建議優先提供）"),
-              shares: z.number().nonnegative().optional().describe("持股股數（未填 current_value 且同幣別時使用）"),
+              currency: z
+                .enum(["TWD", "USD", "HKD", "CNY"])
+                .optional()
+                .describe("可選標註 current_value 的原幣別（省略時視為 base_currency；填 shares 則自動依市場幣別換算）"),
+              current_value: z.number().nonnegative().optional().describe("目前持有市值（依 base_currency 或 asset.currency）"),
+              shares: z.number().nonnegative().optional().describe("持股股數（跨台美股自動以即時 USD/TWD 匯率換算）"),
               target_weight_pct: z.number().min(0).max(100).optional().describe("目標配置權重 %（如 55、35、10）"),
               role_note: z.string().optional(),
             }),
@@ -1163,13 +1176,17 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
           .min(2)
           .max(15)
           .describe("組合標的清單（2-15 檔）"),
+        base_currency: z
+          .enum(["TWD", "USD"])
+          .optional()
+          .describe("跨幣別組合基準幣別（TWD 或 USD）；台美混排省略時預設 TWD"),
         range: z.enum(["6mo", "1y", "2y"]).optional().describe("歷史報酬計算區間，預設 1y"),
         risk_free_rate_pct: z.number().min(0).max(20).optional().describe("年化無風險利率 %，預設 4.0"),
         new_cash_to_invest: z
           .number()
           .nonnegative()
           .optional()
-          .describe("本期新投入定投資金（同幣別），填入即計算只買不賣再平衡買入分配"),
+          .describe("本期新投入定投資金（以 base_currency 計），填入即計算只買不賣再平衡買入分配"),
         rebalance_mode: z
           .enum(["buy_only_dca", "full_rebalance"])
           .optional()

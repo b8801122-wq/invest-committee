@@ -421,11 +421,24 @@ export async function fetchStockSnapshot(
     }
   }
 
+  const cleanInitialTwCode = routed.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+  const initialMisKind: "tse" | "otc" = routed.yahooCandidates[0]?.endsWith(".TWO") ? "otc" : "tse";
+
   const yahooPromise = fetchYahooHistory(routed.yahooCandidates, range);
   const twPromise =
     routed.market === "TW" ? fetchTwseExtras(routed.normalizedCode) : Promise.resolve(null);
+  const initialMisPromise =
+    routed.market === "TW"
+      ? fetchTwMisRealtimeQuotes([{ code: cleanInitialTwCode, marketKind: initialMisKind }]).catch(
+          () => new Map<string, TwRealtimeQuote>(),
+        )
+      : Promise.resolve(new Map<string, TwRealtimeQuote>());
 
-  const [yahooRes, twExtras] = await Promise.all([yahooPromise, twPromise]);
+  const [yahooRes, twExtras, initialMisMap] = await Promise.all([
+    yahooPromise,
+    twPromise,
+    initialMisPromise,
+  ]);
 
   if (!yahooRes.data) {
     const searchRes = await fetchYahooSearchAndNews(rawSymbol, {
@@ -489,15 +502,22 @@ export async function fetchStockSnapshot(
   const isTwEquity = routed.market === "TW" && assetTypeHint !== "etf";
   const isTwFh = isTwEquity && TW_FINANCIAL_HOLDING_CODES.has(cleanTwCode);
   const twMisMarketKind: "tse" | "otc" = y.yahoo_symbol.endsWith(".TWO") ? "otc" : "tse";
+  const initialMisQuote = routed.market === "TW" ? (initialMisMap.get(cleanTwCode) ?? null) : null;
+  const needMisFallback = routed.market === "TW" && !initialMisQuote && twMisMarketKind !== initialMisKind;
 
+  // Enrich Google News zh-TW query with official Chinese short name when available (e.g. "環球晶 6488")
+  const rawCjkName = /[\u4e00-\u9fff]/.test(rawSymbol) ? rawSymbol.trim() : null;
+  const twZhName = initialMisQuote?.name || rawCjkName;
   const gnewsQuery =
     routed.market === "TW"
-      ? `${cleanTwCode} 台股`
+      ? twZhName
+        ? `${twZhName} ${cleanTwCode}`
+        : `${cleanTwCode} 台股`
       : routed.market === "HK"
         ? `${routed.normalizedCode} 港股`
         : "";
 
-  // Enrich in parallel: TWSE MIS real-time / Google News zh-TW / T86 / SEC EDGAR / Yahoo v10 / TW E1-E3 Intel
+  // Enrich in parallel: fallback TWSE MIS (if OTC mismatch) / Google News zh-TW / T86 / SEC EDGAR / Yahoo v10 / TW E1-E3 Intel
   const [
     twInstRaw,
     usSecFin,
@@ -507,7 +527,7 @@ export async function fetchStockSnapshot(
     twGovTables,
     twMarginMap,
     twFhMap,
-    twRealtimeMap,
+    fallbackMisMap,
     googleNewsZhTw,
   ] = await Promise.all([
     routed.market === "TW"
@@ -530,7 +550,7 @@ export async function fetchStockSnapshot(
       : Promise.resolve(null),
     routed.market === "TW" ? fetchTwseMarginMap().catch(() => null) : Promise.resolve(null),
     isTwFh ? fetchTwseFhFinancialsMap().catch(() => null) : Promise.resolve(null),
-    routed.market === "TW"
+    needMisFallback
       ? fetchTwMisRealtimeQuotes([{ code: cleanTwCode, marketKind: twMisMarketKind }]).catch(
           () => new Map<string, TwRealtimeQuote>(),
         )
@@ -538,7 +558,8 @@ export async function fetchStockSnapshot(
     gnewsQuery ? fetchGoogleNewsZhTw(gnewsQuery, 4).catch(() => []) : Promise.resolve([]),
   ]);
 
-  const twRealtimeQuote = routed.market === "TW" ? (twRealtimeMap.get(cleanTwCode) ?? null) : null;
+  const twRealtimeQuote =
+    routed.market === "TW" ? (initialMisQuote ?? fallbackMisMap.get(cleanTwCode) ?? null) : null;
   const useMisRealtime =
     twRealtimeQuote != null &&
     twRealtimeQuote.price != null &&

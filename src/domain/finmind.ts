@@ -6,6 +6,7 @@
  * - Gracefully degrades on HTTP 402 (rate limit) or network timeout without fabricating values.
  */
 
+import { getCachedValue, setCachedValue } from "./edge-cache.js";
 import {
   summarizeInstitutionalFlow,
   type TwInstitutionalDayRecord,
@@ -148,19 +149,10 @@ async function fetchFinMindDataset<T>(
   });
   const url = `${FINMIND_API_URL}?${params.toString()}`;
 
-  const cfCache =
-    typeof caches !== "undefined" && "default" in caches
-      ? (caches as unknown as { default: Cache }).default
-      : null;
   // Cache key excludes auth token so cached public datasets can be shared safely
-  const cacheKey = new Request(url, { method: "GET" });
-
-  if (cfCache) {
-    const cached = await cfCache.match(cacheKey);
-    if (cached) {
-      const json = (await cached.json()) as FinMindEnvelope<T>;
-      return { rows: Array.isArray(json.data) ? json.data : [], rateLimited: false };
-    }
+  const cachedRows = getCachedValue<T[]>(`finmind:${url}`);
+  if (cachedRows !== undefined) {
+    return { rows: cachedRows, rateLimited: false };
   }
 
   const headers: Record<string, string> = {
@@ -172,10 +164,12 @@ async function fetchFinMindDataset<T>(
   }
 
   try {
-    const response = await fetch(url, {
+    const init: RequestInit & { cf?: { cacheTtl?: number; cacheEverything?: boolean } } = {
       headers,
       signal: AbortSignal.timeout(FINMIND_TIMEOUT_MS),
-    });
+      cf: { cacheTtl: cacheTtlSec, cacheEverything: true },
+    };
+    const response = await fetch(url, init);
 
     if (response.status === 402 || response.status === 429) {
       return { rows: [], rateLimited: true, error: `FinMind 達每小時配額上限 (HTTP ${response.status})` };
@@ -191,20 +185,8 @@ async function fetchFinMindDataset<T>(
     }
 
     const rows = Array.isArray(json.data) ? json.data : [];
-    if (cfCache && rows.length > 0) {
-      try {
-        await cfCache.put(
-          cacheKey,
-          new Response(text, {
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${cacheTtlSec}`,
-            },
-          }),
-        );
-      } catch {
-        // Ignore cache write errors
-      }
+    if (rows.length > 0) {
+      setCachedValue(`finmind:${url}`, rows, cacheTtlSec);
     }
 
     return { rows, rateLimited: false };

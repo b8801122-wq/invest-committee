@@ -348,7 +348,14 @@ export function parseGoogleNewsRssXml(xml: string, limit = 4): YahooNewsHeadline
     }
 
     const rawLink = item.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1];
-    const link = rawLink ? decodeHtmlEntities(rawLink) : null;
+    const decodedLink = rawLink ? decodeHtmlEntities(rawLink) : null;
+    // Omit bloated opaque Google News redirect URLs (~500 chars each) to preserve LLM context budget
+    const link =
+      decodedLink &&
+      decodedLink.length <= 160 &&
+      !decodedLink.includes("news.google.com/rss/articles/")
+        ? decodedLink
+        : null;
 
     results.push({
       title,

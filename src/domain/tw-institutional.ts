@@ -7,6 +7,8 @@
  * across multiple tickers queried on the same trading date.
  */
 
+import { fetchJsonUnifiedCached } from "./edge-cache.js";
+
 const T86_TIMEOUT_MS = 6000;
 const USER_AGENT =
   "invest-committee-mcp/1.0 (+https://github.com/b8801122-wq/invest-committee)";
@@ -176,48 +178,11 @@ export function summarizeInstitutionalFlow(
 }
 
 async function fetchJsonCached<T>(url: string, cacheTtlSec: number): Promise<T> {
-  const cfCache =
-    typeof caches !== "undefined" && "default" in caches
-      ? (caches as unknown as { default: Cache }).default
-      : null;
-
-  const cacheKey = new Request(url, { method: "GET" });
-  if (cfCache) {
-    const cached = await cfCache.match(cacheKey);
-    if (cached) {
-      return (await cached.json()) as T;
-    }
-  }
-
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(T86_TIMEOUT_MS),
+  return fetchJsonUnifiedCached<T>(url, {
+    ttlSec: cacheTtlSec,
+    timeoutMs: T86_TIMEOUT_MS,
+    headers: { "User-Agent": USER_AGENT },
   });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
-  }
-
-  const text = await response.text();
-  const parsed = JSON.parse(text) as T;
-
-  if (cfCache) {
-    const toCache = new Response(text, {
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": `public, max-age=${cacheTtlSec}`,
-      },
-    });
-    try {
-      await cfCache.put(cacheKey, toCache);
-    } catch {
-      // Ignore cache write errors in non-standard environments
-    }
-  }
-
-  return parsed;
 }
 
 export async function fetchTwseInstitutionalFlow(

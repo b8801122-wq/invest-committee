@@ -135,7 +135,7 @@ describe("M2: Google News zh-TW RSS parser", () => {
       </item>
       <item>
         <title>外資連買台積電 &#39;AI需求強勁&#39; - 鉅亨網</title>
-        <link>https://news.google.com/rss/articles/abc2</link>
+        <link>https://news.cnyes.com/news/id/5812345</link>
         <pubDate>Wed, 23 Dec 2026 09:15:00 GMT</pubDate>
       </item>
       <item>
@@ -152,13 +152,13 @@ describe("M2: Google News zh-TW RSS parser", () => {
       title: "台積電(2330)法說會前瞻 & 2奈米進度",
       publisher: "經濟日報",
       published_at: "2026-12-24",
-      link: "https://news.google.com/rss/articles/abc1",
+      link: null, // Google News opaque redirect URL omitted to save tokens
     });
     expect(items[1]).toEqual({
       title: "外資連買台積電 'AI需求強勁'",
       publisher: "鉅亨網",
       published_at: "2026-12-23",
-      link: "https://news.google.com/rss/articles/abc2",
+      link: "https://news.cnyes.com/news/id/5812345",
     });
   });
 });
