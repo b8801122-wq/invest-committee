@@ -84,6 +84,11 @@ export interface WatchlistCheckItemResult {
     next_earnings_date: string | null;
     days_to_earnings: number | null;
     is_earnings_imminent: boolean;
+    market_state: string | null;
+    extended_hours_price: number | null;
+    extended_hours_change_pct: number | null;
+    eps_beat_4q: number | null;
+    eps_revisions_30d: string | null;
   } | null;
   etf_digest: {
     category: string | null;
@@ -822,11 +827,22 @@ export async function runBatchWatchlistCheck(
       beta = ySum.valuation.beta;
     }
 
+    const extPrice =
+      ySum?.extended_hours.market_state === "PRE"
+        ? (ySum.extended_hours.pre_market_price ?? ySum.extended_hours.post_market_price)
+        : (ySum?.extended_hours.post_market_price ?? ySum?.extended_hours.pre_market_price ?? null);
+    const extChgPct =
+      ySum?.extended_hours.market_state === "PRE"
+        ? (ySum.extended_hours.pre_market_change_pct ?? ySum.extended_hours.post_market_change_pct)
+        : (ySum?.extended_hours.post_market_change_pct ?? ySum?.extended_hours.pre_market_change_pct ?? null);
+
     const consensusAndEvents: WatchlistCheckItemResult["consensus_and_events"] =
       ySum &&
       (ySum.analyst_consensus.analyst_count != null ||
         ySum.analyst_consensus.target_mean != null ||
-        ySum.events.next_earnings_date != null)
+        ySum.events.next_earnings_date != null ||
+        extPrice != null ||
+        ySum.earnings_intelligence != null)
         ? {
             recommendation_key: ySum.analyst_consensus.recommendation_key,
             analyst_count: ySum.analyst_consensus.analyst_count,
@@ -835,6 +851,13 @@ export async function runBatchWatchlistCheck(
             next_earnings_date: ySum.events.next_earnings_date,
             days_to_earnings: ySum.events.days_to_earnings,
             is_earnings_imminent: ySum.events.is_earnings_imminent,
+            market_state: ySum.extended_hours.market_state,
+            extended_hours_price: extPrice,
+            extended_hours_change_pct: extChgPct,
+            eps_beat_4q: ySum.earnings_intelligence
+              ? ySum.earnings_intelligence.beat_count_4q
+              : null,
+            eps_revisions_30d: ySum.earnings_intelligence?.revision_momentum ?? null,
           }
         : null;
 
@@ -901,6 +924,9 @@ export async function runBatchWatchlistCheck(
     if (etfDigest?.premium_discount_pct != null && etfDigest.premium_discount_pct >= 1.5) {
       flags.push(`⚠️ ETF溢價偏高(+${etfDigest.premium_discount_pct}%)`);
     }
+    if (extChgPct != null && Math.abs(extChgPct) >= 2) {
+      flags.push(`⚡ 盤前/盤後異動(${extChgPct >= 0 ? "+" : ""}${extChgPct}%)`);
+    }
     if (twUpcomingExDate) {
       flags.push(`📅 除權息(${twUpcomingExDate})`);
     }
@@ -929,6 +955,7 @@ export async function runBatchWatchlistCheck(
       hasTwPenalty ||
       secComplianceRedFlag ||
       consensusAndEvents?.is_earnings_imminent ||
+      (extChgPct != null && Math.abs(extChgPct) >= 2) ||
       (etfDigest?.premium_discount_pct != null && etfDigest.premium_discount_pct >= 1.5) ||
       (twInstDigest && twInstDigest.total_streak_days <= -5)
     ) {

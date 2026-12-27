@@ -84,6 +84,92 @@ export function routeSymbol(
 
   const upper = trimmed.toUpperCase();
 
+  // Google Finance / TradingView colon exchange formats:
+  // Supports both TICKER:EXCHANGE (AAPL:NASDAQ, 2330:TPE) and EXCHANGE:TICKER (NASDAQ:NVDA, TWSE:2330)
+  if (upper.includes(":")) {
+    const [leftRaw, rightRaw] = upper.split(":", 2);
+    const left = (leftRaw ?? "").trim();
+    const right = (rightRaw ?? "").trim();
+    const EXCHANGE_MAP: Record<string, { market: MarketCode; suffix: string }> = {
+      NASDAQ: { market: "US", suffix: "" },
+      NYSE: { market: "US", suffix: "" },
+      NYSEARCA: { market: "US", suffix: "" },
+      NYSEAMERICAN: { market: "US", suffix: "" },
+      AMEX: { market: "US", suffix: "" },
+      BATS: { market: "US", suffix: "" },
+      OTCMKTS: { market: "US", suffix: "" },
+      TPE: { market: "TW", suffix: ".TW" },
+      TWSE: { market: "TW", suffix: ".TW" },
+      TW: { market: "TW", suffix: ".TW" },
+      TPEX: { market: "TW", suffix: ".TWO" },
+      TWO: { market: "TW", suffix: ".TWO" },
+      GTSM: { market: "TW", suffix: ".TWO" },
+      HKG: { market: "HK", suffix: ".HK" },
+      HKEX: { market: "HK", suffix: ".HK" },
+      HK: { market: "HK", suffix: ".HK" },
+      SHA: { market: "CN", suffix: ".SS" },
+      SSE: { market: "CN", suffix: ".SS" },
+      SH: { market: "CN", suffix: ".SS" },
+      SHE: { market: "CN", suffix: ".SZ" },
+      SZSE: { market: "CN", suffix: ".SZ" },
+      SZ: { market: "CN", suffix: ".SZ" },
+    };
+
+    const rightEx = EXCHANGE_MAP[right];
+    const leftEx = EXCHANGE_MAP[left];
+    const matched = rightEx
+      ? { ticker: left, ex: rightEx, exLabel: right }
+      : leftEx
+        ? { ticker: right, ex: leftEx, exLabel: left }
+        : null;
+
+    if (matched && matched.ticker) {
+      const { ticker, ex, exLabel } = matched;
+      if (ex.market === "US") {
+        const yahooTicker = ticker.replace(/\./g, "-");
+        const candidates = yahooTicker === ticker ? [ticker] : [yahooTicker, ticker];
+        return {
+          status: "resolved",
+          input: rawSymbol,
+          normalizedCode: ticker,
+          market: "US",
+          yahooCandidates: candidates,
+          reason: `依交易所代號 ${exLabel} 路由至美股`,
+        };
+      }
+      if (ex.market === "TW") {
+        const altSuffix = ex.suffix === ".TW" ? ".TWO" : ".TW";
+        return {
+          status: "resolved",
+          input: rawSymbol,
+          normalizedCode: ticker,
+          market: "TW",
+          yahooCandidates: [`${ticker}${ex.suffix}`, `${ticker}${altSuffix}`],
+          reason: `依交易所代號 ${exLabel} 路由至台股`,
+        };
+      }
+      if (ex.market === "HK") {
+        const padded = /^\d+$/.test(ticker) ? ticker.padStart(4, "0") : ticker;
+        return {
+          status: "resolved",
+          input: rawSymbol,
+          normalizedCode: `${padded}.HK`,
+          market: "HK",
+          yahooCandidates: [`${padded}.HK`],
+          reason: `依交易所代號 ${exLabel} 路由至港股`,
+        };
+      }
+      return {
+        status: "resolved",
+        input: rawSymbol,
+        normalizedCode: ticker,
+        market: "CN",
+        yahooCandidates: [`${ticker}${ex.suffix}`],
+        reason: `依交易所代號 ${exLabel} 路由至 A 股`,
+      };
+    }
+  }
+
   // Explicit suffix rules
   if (upper.endsWith(".TW") || upper.endsWith(".TWO")) {
     const base = upper.replace(/\.(TW|TWO)$/, "");

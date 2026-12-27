@@ -16,7 +16,7 @@ import { fetchTwMarketContext } from "../domain/tw-open-intel.js";
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.4.0",
+  version: "1.5.0",
   description:
     "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/TPEx/MIS ETF/TAIFEX/FinMind/SEC EDGAR (10-K/Form 4/13D/13F) & Yahoo consensus intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
@@ -391,6 +391,13 @@ const SnapshotOutputSchema = z.object({
     .nullable(),
   yahoo_quote_summary: z
     .object({
+      extended_hours: z.object({
+        market_state: z.string().nullable(),
+        pre_market_price: z.number().nullable(),
+        pre_market_change_pct: z.number().nullable(),
+        post_market_price: z.number().nullable(),
+        post_market_change_pct: z.number().nullable(),
+      }),
       valuation: z.object({
         trailing_pe: z.number().nullable(),
         forward_pe: z.number().nullable(),
@@ -415,6 +422,33 @@ const SnapshotOutputSchema = z.object({
         insiders_held_pct: z.number().nullable(),
         short_pct_of_float: z.number().nullable(),
       }),
+      earnings_intelligence: z
+        .object({
+          recent_4q_surprises: z.array(
+            z.object({
+              quarter: z.string(),
+              eps_actual: z.number().nullable(),
+              eps_estimate: z.number().nullable(),
+              surprise_pct: z.number().nullable(),
+            }),
+          ),
+          beat_count_4q: z.number(),
+          miss_count_4q: z.number(),
+          current_year_eps_growth_pct: z.number().nullable(),
+          next_year_eps_growth_pct: z.number().nullable(),
+          revisions_30d_up: z.number().nullable(),
+          revisions_30d_down: z.number().nullable(),
+          revision_momentum: z.string().nullable(),
+          recent_upgrades_downgrades: z.array(
+            z.object({
+              date: z.string(),
+              firm: z.string(),
+              to_grade: z.string(),
+              action: z.string(),
+            }),
+          ),
+        })
+        .nullable(),
       events: z.object({
         next_earnings_date: z.string().nullable(),
         days_to_earnings: z.number().nullable(),
@@ -799,6 +833,11 @@ const BatchWatchlistOutputSchema = z.object({
           next_earnings_date: z.string().nullable(),
           days_to_earnings: z.number().nullable(),
           is_earnings_imminent: z.boolean(),
+          market_state: z.string().nullable(),
+          extended_hours_price: z.number().nullable(),
+          extended_hours_change_pct: z.number().nullable(),
+          eps_beat_4q: z.number().nullable(),
+          eps_revisions_30d: z.string().nullable(),
         })
         .nullable(),
       etf_digest: z

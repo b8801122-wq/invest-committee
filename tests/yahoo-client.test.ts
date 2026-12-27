@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { routeSymbol } from "../src/domain/routing.js";
 import {
   clearYahooCaches,
   fetchYahooJsonWithFailover,
   formatTimestampInTimezone,
   parseYahooChartNode,
   parseYahooQuoteSummary,
+  repairIsolatedPriceSpikes,
 } from "../src/domain/yahoo-client.js";
 
 describe("yahoo-client resilient parser & failover", () => {
@@ -201,5 +203,80 @@ describe("yahoo-client resilient parser & failover", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]).toContain("query1.finance.yahoo.com");
     expect(calls[1]).toContain("query2.finance.yahoo.com");
+  });
+
+  it("repairs isolated 100x and 0.01x single-bar unit mixup glitches (F2)", () => {
+    const repaired = repairIsolatedPriceSpikes([
+      { date: "2026-12-20", open: 100, high: 102, low: 99, close: 101, volume: 1000 },
+      { date: "2026-12-21", open: 10150, high: 10300, low: 10050, close: 10200, volume: 1000 }, // 100x glitch
+      { date: "2026-12-22", open: 102, high: 104, low: 101, close: 103, volume: 1000 },
+      { date: "2026-12-23", open: 1.03, high: 1.05, low: 1.01, close: 1.04, volume: 1000 }, // 0.01x glitch
+      { date: "2026-12-24", open: 104, high: 106, low: 103, close: 105, volume: 1000 },
+    ]);
+
+    expect(repaired[1]!.close).toBe(102);
+    expect(repaired[3]!.close).toBe(104);
+  });
+
+  it("routes Google Finance and TradingView colon exchange tickers (F3)", () => {
+    const aapl = routeSymbol("AAPL:NASDAQ");
+    expect(aapl.status).toBe("resolved");
+    expect(aapl.market).toBe("US");
+    expect(aapl.normalizedCode).toBe("AAPL");
+
+    const brkb = routeSymbol("NYSE:BRK.B");
+    expect(brkb.status).toBe("resolved");
+    expect(brkb.market).toBe("US");
+    expect(brkb.yahooCandidates[0]).toBe("BRK-B");
+
+    const tsmc = routeSymbol("2330:TPE");
+    expect(tsmc.status).toBe("resolved");
+    expect(tsmc.market).toBe("TW");
+    expect(tsmc.yahooCandidates[0]).toBe("2330.TW");
+
+    const gw = routeSymbol("6488:TPEX");
+    expect(gw.status).toBe("resolved");
+    expect(gw.market).toBe("TW");
+    expect(gw.yahooCandidates[0]).toBe("6488.TWO");
+  });
+
+  it("parses Y1-Y4 extended hours, 4Q EPS surprises, 30d analyst revisions, and bank upgrades", () => {
+    const parsed = parseYahooQuoteSummary(
+      {
+        price: {
+          marketState: "CLOSED",
+          regularMarketPrice: { raw: 208.16 },
+          postMarketPrice: { raw: 215.0 },
+          postMarketChangePercent: { raw: 0.0328 },
+        },
+        earningsHistory: {
+          history: [
+            { quarter: { fmt: "2026-03-31" }, epsActual: { raw: 0.33 }, epsEstimate: { raw: 0.28 }, surprisePercent: { raw: 0.18 } },
+            { quarter: { fmt: "2026-06-30" }, epsActual: { raw: 0.41 }, epsEstimate: { raw: 0.35 }, surprisePercent: { raw: 0.17 } },
+          ],
+        },
+        earningsTrend: {
+          trend: [
+            { period: "0y", growth: { raw: 1.25 }, epsRevisions: { upLast30days: { raw: 20 }, downLast30days: { raw: 1 } } },
+            { period: "+1y", growth: { raw: 0.5 } },
+          ],
+        },
+        upgradeDowngradeHistory: {
+          history: [
+            { epochGradeDate: 1793750400, firm: "Barclays", toGrade: "Overweight", action: "main" },
+          ],
+        },
+      },
+      "PLTR",
+    );
+
+    expect(parsed.extended_hours.market_state).toBe("CLOSED");
+    expect(parsed.extended_hours.post_market_price).toBe(215);
+    expect(parsed.extended_hours.post_market_change_pct).toBe(3.28);
+    expect(parsed.earnings_intelligence).not.toBeNull();
+    expect(parsed.earnings_intelligence!.beat_count_4q).toBe(2);
+    expect(parsed.earnings_intelligence!.current_year_eps_growth_pct).toBe(125);
+    expect(parsed.earnings_intelligence!.revision_momentum).toContain("強烈上修");
+    expect(parsed.earnings_intelligence!.recent_upgrades_downgrades[0]!.firm).toBe("Barclays");
   });
 });

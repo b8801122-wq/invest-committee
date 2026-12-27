@@ -350,8 +350,9 @@ export function parseYahooChartNode(
     }
   }
 
-  const deduped = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-  if (deduped.length === 0) return null;
+  const rawDeduped = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  if (rawDeduped.length === 0) return null;
+  const deduped = repairIsolatedPriceSpikes(rawDeduped);
 
   const latestBar = deduped[deduped.length - 1]!;
   const prevBar = deduped.length >= 2 ? deduped[deduped.length - 2] : undefined;
@@ -403,6 +404,52 @@ export function parseYahooChartNode(
   };
 }
 
+/**
+ * F2 (inspired by yfinance _repair_unit_mixups):
+ * Repairs isolated single-bar 100x or 0.01x currency/unit mixup glitches where neighboring
+ * trading days agree within 2x but the middle bar jumped ~100x or dropped ~0.01x and reverted.
+ */
+export function repairIsolatedPriceSpikes(bars: OhlcvBar[]): OhlcvBar[] {
+  if (bars.length < 3) return bars;
+  const out = bars.map((b) => ({ ...b }));
+
+  for (let i = 1; i < out.length - 1; i++) {
+    const prev = out[i - 1]!;
+    const curr = out[i]!;
+    const next = out[i + 1]!;
+    if (prev.close <= 0 || next.close <= 0 || curr.close <= 0) continue;
+
+    // Ensure neighbors are consistent (not a real split or trading halt gap)
+    const neighborRatio = Math.max(prev.close, next.close) / Math.min(prev.close, next.close);
+    if (neighborRatio > 2) continue;
+
+    const ref = (prev.close + next.close) / 2;
+    const ratio = curr.close / ref;
+    let scale = 1;
+    if (ratio >= 50 && ratio <= 200) {
+      scale = 0.01;
+    } else if (ratio >= 0.005 && ratio <= 0.02) {
+      scale = 100;
+    }
+
+    if (scale !== 1) {
+      const o = round2(curr.open * scale);
+      const h = round2(curr.high * scale);
+      const l = round2(curr.low * scale);
+      const c = round2(curr.close * scale);
+      out[i] = {
+        ...curr,
+        open: o,
+        high: Math.max(o, h, l, c),
+        low: Math.min(o, h, l, c),
+        close: c,
+      };
+    }
+  }
+
+  return out;
+}
+
 export async function fetchYahooChartResilient(
   yahooCandidates: string[],
   range: "3mo" | "6mo" | "1y" | "2y" = "1y",
@@ -442,57 +489,83 @@ export async function fetchYahooChartResilient(
   return { data: null, errors };
 }
 
-// ---------- Cookie + Crumb Auth (Single-Flight) ----------
+// ---------- Cookie + Crumb Auth (Single-Flight + Dual-Track Fallback) ----------
+
+function extractCookieHeader(headers: Headers): string {
+  const headersAny = headers as Headers & { getSetCookie?: () => string[] };
+  const setCookies =
+    typeof headersAny.getSetCookie === "function"
+      ? headersAny.getSetCookie()
+      : [headers.get("set-cookie")].filter((c): c is string => Boolean(c));
+
+  return setCookies
+    .map((c) => c.split(";")[0]?.trim())
+    .filter(Boolean)
+    .join("; ");
+}
+
+async function fetchCrumbWithCookie(cookieHeader: string): Promise<string | null> {
+  for (const host of YAHOO_HOSTS) {
+    try {
+      const crumbRes = await fetch(`https://${host}/v1/test/getcrumb`, {
+        headers: {
+          "User-Agent": BROWSER_USER_AGENT,
+          Cookie: cookieHeader,
+        },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!crumbRes.ok) continue;
+      const crumb = (await crumbRes.text()).trim();
+      if (
+        crumb &&
+        crumb.length > 0 &&
+        crumb.length < 64 &&
+        !crumb.includes("Too Many") &&
+        !crumb.includes("<")
+      ) {
+        return crumb;
+      }
+    } catch {
+      // Try next host
+    }
+  }
+  return null;
+}
 
 async function mintYahooAuthSession(): Promise<YahooAuthSession | null> {
-  try {
-    const cookieRes = await fetch("https://fc.yahoo.com", {
-      headers: { "User-Agent": BROWSER_USER_AGENT },
-      redirect: "manual",
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+  // F1 (inspired by yfinance/data.py): dual-track cookie harvesting for global edge PoP resilience
+  const cookieEndpoints = ["https://fc.yahoo.com", "https://finance.yahoo.com/quote/AAPL"];
 
-    const headersAny = cookieRes.headers as Headers & { getSetCookie?: () => string[] };
-    const setCookies =
-      typeof headersAny.getSetCookie === "function"
-        ? headersAny.getSetCookie()
-        : [cookieRes.headers.get("set-cookie")].filter((c): c is string => Boolean(c));
+  for (const cookieUrl of cookieEndpoints) {
+    try {
+      const cookieRes = await fetch(cookieUrl, {
+        headers: {
+          "User-Agent": BROWSER_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
 
-    const cookieHeader = setCookies
-      .map((c) => c.split(";")[0]?.trim())
-      .filter(Boolean)
-      .join("; ");
+      const cookieHeader = extractCookieHeader(cookieRes.headers);
+      if (!cookieHeader) continue;
 
-    if (!cookieHeader) return null;
-
-    for (const host of YAHOO_HOSTS) {
-      try {
-        const crumbRes = await fetch(`https://${host}/v1/test/getcrumb`, {
-          headers: {
-            "User-Agent": BROWSER_USER_AGENT,
-            Cookie: cookieHeader,
-          },
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (!crumbRes.ok) continue;
-        const crumb = (await crumbRes.text()).trim();
-        if (crumb && crumb.length > 0 && crumb.length < 64 && !crumb.includes("Too Many") && !crumb.includes("<")) {
-          const session: YahooAuthSession = {
-            cookie: cookieHeader,
-            crumb,
-            expiresAt: Date.now() + CRUMB_CACHE_TTL_MS,
-          };
-          cachedAuth = session;
-          return session;
-        }
-      } catch {
-        // Try next host
+      const crumb = await fetchCrumbWithCookie(cookieHeader);
+      if (crumb) {
+        const session: YahooAuthSession = {
+          cookie: cookieHeader,
+          crumb,
+          expiresAt: Date.now() + CRUMB_CACHE_TTL_MS,
+        };
+        cachedAuth = session;
+        return session;
       }
+    } catch {
+      // Fall through to next cookie endpoint
     }
-    return null;
-  } catch {
-    return null;
   }
+
+  return null;
 }
 
 async function getYahooAuthSession(forceRefresh = false): Promise<YahooAuthSession | null> {
@@ -514,6 +587,13 @@ async function getYahooAuthSession(forceRefresh = false): Promise<YahooAuthSessi
 // ---------- Yahoo v10 quoteSummary (Valuation + Consensus + Events + ETF) ----------
 
 export interface YahooQuoteSummaryResult {
+  extended_hours: {
+    market_state: string | null;
+    pre_market_price: number | null;
+    pre_market_change_pct: number | null;
+    post_market_price: number | null;
+    post_market_change_pct: number | null;
+  };
   valuation: {
     trailing_pe: number | null;
     forward_pe: number | null;
@@ -538,6 +618,27 @@ export interface YahooQuoteSummaryResult {
     insiders_held_pct: number | null;
     short_pct_of_float: number | null;
   };
+  earnings_intelligence: {
+    recent_4q_surprises: Array<{
+      quarter: string;
+      eps_actual: number | null;
+      eps_estimate: number | null;
+      surprise_pct: number | null;
+    }>;
+    beat_count_4q: number;
+    miss_count_4q: number;
+    current_year_eps_growth_pct: number | null;
+    next_year_eps_growth_pct: number | null;
+    revisions_30d_up: number | null;
+    revisions_30d_down: number | null;
+    revision_momentum: string | null;
+    recent_upgrades_downgrades: Array<{
+      date: string;
+      firm: string;
+      to_grade: string;
+      action: string;
+    }>;
+  } | null;
   events: {
     next_earnings_date: string | null;
     days_to_earnings: number | null;
@@ -559,6 +660,7 @@ export interface YahooQuoteSummaryResult {
 }
 
 export interface RawQuoteSummaryNode {
+  price?: Record<string, unknown>;
   summaryDetail?: Record<string, unknown>;
   defaultKeyStatistics?: Record<string, unknown>;
   financialData?: Record<string, unknown>;
@@ -581,6 +683,33 @@ export interface RawQuoteSummaryNode {
       holdingPercent?: unknown;
     }>;
   };
+  earningsHistory?: {
+    history?: Array<{
+      quarter?: unknown;
+      epsActual?: unknown;
+      epsEstimate?: unknown;
+      surprisePercent?: unknown;
+    }>;
+  };
+  earningsTrend?: {
+    trend?: Array<{
+      period?: string;
+      growth?: unknown;
+      epsRevisions?: {
+        upLast7days?: unknown;
+        upLast30days?: unknown;
+        downLast30days?: unknown;
+      };
+    }>;
+  };
+  upgradeDowngradeHistory?: {
+    history?: Array<{
+      epochGradeDate?: number;
+      firm?: string;
+      toGrade?: string;
+      action?: string;
+    }>;
+  };
 }
 
 interface RawQuoteSummaryResponse {
@@ -600,11 +729,27 @@ export function parseYahooQuoteSummary(
   currentPrice?: number | null,
   referenceDate: Date = new Date(),
 ): YahooQuoteSummaryResult {
+  const px = node.price ?? {};
   const sd = node.summaryDetail ?? {};
   const ks = node.defaultKeyStatistics ?? {};
   const fd = node.financialData ?? {};
   const mh = node.majorHoldersBreakdown ?? {};
   const notes: string[] = [];
+
+  // Y1: Extended hours (pre-market / post-market) & market state
+  const marketState =
+    typeof px.marketState === "string" && px.marketState.trim() ? px.marketState.trim() : null;
+  const rawPrePx = extractRawNumber(px.preMarketPrice);
+  const preMarketPrice = rawPrePx != null && rawPrePx > 0 ? round2(rawPrePx) : null;
+  const rawPreChg = extractRawNumber(px.preMarketChangePercent);
+  const preMarketChangePct =
+    rawPreChg != null && Math.abs(rawPreChg) <= 5 ? round2(rawPreChg * 100) : null;
+
+  const rawPostPx = extractRawNumber(px.postMarketPrice);
+  const postMarketPrice = rawPostPx != null && rawPostPx > 0 ? round2(rawPostPx) : null;
+  const rawPostChg = extractRawNumber(px.postMarketChangePercent);
+  const postMarketChangePct =
+    rawPostChg != null && Math.abs(rawPostChg) <= 5 ? round2(rawPostChg * 100) : null;
 
   const rawTrailingPe = extractRawNumber(sd.trailingPE);
   const trailingPe =
@@ -647,7 +792,7 @@ export function parseYahooQuoteSummary(
   const rawBeta = extractRawNumber(sd.beta) ?? extractRawNumber(ks.beta);
   const beta = rawBeta != null && rawBeta > -10 && rawBeta < 15 ? round2(rawBeta) : null;
 
-  const marketCap = extractRawNumber(sd.marketCap);
+  const marketCap = extractRawNumber(sd.marketCap) ?? extractRawNumber(px.marketCap);
   const rawRoe = extractRawNumber(fd.returnOnEquity);
   const roePct = rawRoe != null && Math.abs(rawRoe) <= 20 ? round2(rawRoe * 100) : null;
 
@@ -676,7 +821,7 @@ export function parseYahooQuoteSummary(
       ? round2(extractRawNumber(fd.targetHighPrice)!)
       : null;
 
-  const refPrice = currentPrice ?? extractRawNumber(fd.currentPrice);
+  const refPrice = currentPrice ?? extractRawNumber(fd.currentPrice) ?? extractRawNumber(px.regularMarketPrice);
   const upsideToMeanPct =
     targetMean != null && refPrice != null && refPrice > 0
       ? round2(((targetMean - refPrice) / refPrice) * 100)
@@ -701,6 +846,100 @@ export function parseYahooQuoteSummary(
     rawShortFloat != null && rawShortFloat >= 0 && rawShortFloat <= 2
       ? round2(rawShortFloat * 100)
       : null;
+
+  // Y2–Y4: Earnings surprises (4Q), EPS revision momentum (30d), and recent bank upgrades/downgrades
+  const rawSurprises = node.earningsHistory?.history ?? [];
+  const recent4qSurprises = rawSurprises
+    .slice(-4)
+    .map((h) => {
+      const quarter = extractFmtString(h.quarter);
+      if (!quarter) return null;
+      const actual = extractRawNumber(h.epsActual);
+      const est = extractRawNumber(h.epsEstimate);
+      const surp = extractRawNumber(h.surprisePercent);
+      return {
+        quarter,
+        eps_actual: actual != null ? round2(actual) : null,
+        eps_estimate: est != null ? round2(est) : null,
+        surprise_pct: surp != null && Math.abs(surp) <= 50 ? round2(surp * 100) : null,
+      };
+    })
+    .filter(
+      (
+        x,
+      ): x is {
+        quarter: string;
+        eps_actual: number | null;
+        eps_estimate: number | null;
+        surprise_pct: number | null;
+      } => x !== null,
+    );
+
+  const beatCount4q = recent4qSurprises.filter((s) => s.surprise_pct != null && s.surprise_pct > 0).length;
+  const missCount4q = recent4qSurprises.filter((s) => s.surprise_pct != null && s.surprise_pct < 0).length;
+
+  const trendRows = node.earningsTrend?.trend ?? [];
+  const row0y = trendRows.find((t) => t.period === "0y");
+  const row1y = trendRows.find((t) => t.period === "+1y");
+  const row0q = trendRows.find((t) => t.period === "0q");
+
+  const rawCurYrGrowth = extractRawNumber(row0y?.growth);
+  const currentYearEpsGrowthPct =
+    rawCurYrGrowth != null && Math.abs(rawCurYrGrowth) <= 50 ? round2(rawCurYrGrowth * 100) : null;
+  const rawNextYrGrowth = extractRawNumber(row1y?.growth);
+  const nextYearEpsGrowthPct =
+    rawNextYrGrowth != null && Math.abs(rawNextYrGrowth) <= 50 ? round2(rawNextYrGrowth * 100) : null;
+
+  const revSource = row0y?.epsRevisions ?? row0q?.epsRevisions;
+  const up30 = extractRawNumber(revSource?.upLast30days);
+  const down30 = extractRawNumber(revSource?.downLast30days);
+  const revUp30 = up30 != null ? Math.round(up30) : null;
+  const revDown30 = down30 != null ? Math.round(down30) : null;
+
+  let revisionMomentum: string | null = null;
+  if (revUp30 != null && revDown30 != null && revUp30 + revDown30 > 0) {
+    if (revUp30 >= revDown30 * 2 && revUp30 >= 2) {
+      revisionMomentum = `強烈上修 (${revUp30}上/${revDown30}下)`;
+    } else if (revDown30 >= revUp30 * 2 && revDown30 >= 2) {
+      revisionMomentum = `明顯下修 (${revUp30}上/${revDown30}下)`;
+    } else {
+      revisionMomentum = `多空分歧/中性 (${revUp30}上/${revDown30}下)`;
+    }
+  }
+
+  const recentUpgrades = (node.upgradeDowngradeHistory?.history ?? [])
+    .slice(0, 3)
+    .map((u) => {
+      if (!u.firm || !u.toGrade || typeof u.epochGradeDate !== "number") return null;
+      return {
+        date: new Date(u.epochGradeDate * 1000).toISOString().slice(0, 10),
+        firm: u.firm.trim(),
+        to_grade: u.toGrade.trim(),
+        action: (u.action ?? "reit").trim(),
+      };
+    })
+    .filter((x): x is { date: string; firm: string; to_grade: string; action: string } => x !== null);
+
+  const hasEarningsIntel =
+    recent4qSurprises.length > 0 ||
+    currentYearEpsGrowthPct != null ||
+    nextYearEpsGrowthPct != null ||
+    revisionMomentum != null ||
+    recentUpgrades.length > 0;
+
+  const earningsIntelligence = hasEarningsIntel
+    ? {
+        recent_4q_surprises: recent4qSurprises,
+        beat_count_4q: beatCount4q,
+        miss_count_4q: missCount4q,
+        current_year_eps_growth_pct: currentYearEpsGrowthPct,
+        next_year_eps_growth_pct: nextYearEpsGrowthPct,
+        revisions_30d_up: revUp30,
+        revisions_30d_down: revDown30,
+        revision_momentum: revisionMomentum,
+        recent_upgrades_downgrades: recentUpgrades,
+      }
+    : null;
 
   // Upcoming events (earnings & ex-dividend)
   const earningsDates = node.calendarEvents?.earnings?.earningsDate ?? [];
@@ -758,6 +997,13 @@ export function parseYahooQuoteSummary(
     : null;
 
   return {
+    extended_hours: {
+      market_state: marketState,
+      pre_market_price: preMarketPrice,
+      pre_market_change_pct: preMarketChangePct,
+      post_market_price: postMarketPrice,
+      post_market_change_pct: postMarketChangePct,
+    },
     valuation: {
       trailing_pe: trailingPe,
       forward_pe: forwardPe,
@@ -782,6 +1028,7 @@ export function parseYahooQuoteSummary(
       insiders_held_pct: insidersHeldPct,
       short_pct_of_float: shortPctOfFloat,
     },
+    earnings_intelligence: earningsIntelligence,
     events: {
       next_earnings_date: nextEarningsFmt,
       days_to_earnings: daysToEarnings,
@@ -795,7 +1042,7 @@ export function parseYahooQuoteSummary(
 }
 
 const QUOTE_SUMMARY_MODULES =
-  "summaryDetail,defaultKeyStatistics,financialData,calendarEvents,majorHoldersBreakdown,fundProfile,topHoldings";
+  "price,summaryDetail,defaultKeyStatistics,financialData,calendarEvents,majorHoldersBreakdown,fundProfile,topHoldings,earningsHistory,earningsTrend,upgradeDowngradeHistory";
 
 export async function fetchYahooQuoteSummary(
   yahooSymbol: string,
