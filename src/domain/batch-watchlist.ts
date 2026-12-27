@@ -25,12 +25,23 @@ import {
   type RawT86Response,
   type TwInstitutionalDayRecord,
 } from "./tw-institutional.js";
+import {
+  extractTwGovernanceForCode,
+  fetchTpexSharedTables,
+  fetchTwGovernanceSharedTables,
+  fetchTwOpenJson,
+  fetchTwseFhFinancialsMap,
+  fetchTwseMarginMap,
+  parseMisEtfMap,
+  TW_FINANCIAL_HOLDING_CODES,
+} from "./tw-open-intel.js";
 import { fetchYahooQuoteSummary, type YahooQuoteSummaryResult } from "./yahoo-client.js";
 
 const FETCH_TIMEOUT_MS = 7000;
 const USER_AGENT = "invest-committee-mcp/1.0 (contact@invest-committee.dev)";
 const MANDATORY_DISCLAIMER = "僅供研究參考，非投資建議，下單與盈虧自負。";
-const MAX_BATCH_QUOTE_SUMMARIES = 12;
+const MAX_BATCH_QUOTE_SUMMARIES_US_ONLY = 12;
+const MAX_BATCH_QUOTE_SUMMARIES_MIXED = 8;
 
 export interface WatchlistItemInput {
   symbol: string;
@@ -78,6 +89,10 @@ export interface WatchlistCheckItemResult {
     category: string | null;
     expense_ratio_pct: number | null;
     top_3_holdings: Array<{ symbol: string; weight_pct: number }>;
+    estimated_nav: number | null;
+    premium_discount_pct: number | null;
+    daily_unit_change: number | null;
+    dca_rank: number | null;
   } | null;
   tw_institutional_digest: {
     days_available: number;
@@ -85,6 +100,8 @@ export interface WatchlistCheckItemResult {
     sum_5d_trust_shares: number | null;
     total_streak_days: number;
     flow_signal: string;
+    margin_utilization_pct: number | null;
+    short_to_margin_ratio_pct: number | null;
   } | null;
   technical_digest: {
     daily_trend: string;
@@ -415,8 +432,29 @@ export async function runBatchWatchlistCheck(
     }
   });
 
-  // Select up to MAX_BATCH_QUOTE_SUMMARIES symbols for Yahoo v10 quoteSummary
+  // Detect TW subtypes to load only needed shared tables (staying safely under 50 subrequests)
+  let hasTwEtf = false;
+  let hasTwEquity = false;
+  let hasTwFh = false;
+  let hasTwOtcCandidate = false;
+  routedItems.forEach(({ item, route }, idx) => {
+    const y = yahooResults[idx]?.data;
+    if (route.market === "TW" && y) {
+      const clean = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+      const aType = inferAssetType("TW", route.normalizedCode, y.instrument_type, item.asset_type);
+      if (aType === "etf") {
+        hasTwEtf = true;
+      } else {
+        hasTwEquity = true;
+        if (TW_FINANCIAL_HOLDING_CODES.has(clean)) hasTwFh = true;
+        if (twTables?.bwibbu && !twTables.bwibbu.has(clean)) hasTwOtcCandidate = true;
+      }
+    }
+  });
+
+  // Select up to budget cap symbols for Yahoo v10 quoteSummary
   // (prioritize non-TW stocks & ETFs first to stay safely inside Workers 50-subrequest budget)
+  const summaryCap = hasTw ? MAX_BATCH_QUOTE_SUMMARIES_MIXED : MAX_BATCH_QUOTE_SUMMARIES_US_ONLY;
   const quoteSummaryCandidates: Array<{ idx: number; symbol: string; currentPrice: number | null; priority: number }> = [];
   routedItems.forEach(({ route }, idx) => {
     const y = yahooResults[idx]?.data;
@@ -431,10 +469,20 @@ export async function runBatchWatchlistCheck(
     }
   });
   quoteSummaryCandidates.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
-  const selectedSummaries = quoteSummaryCandidates.slice(0, MAX_BATCH_QUOTE_SUMMARIES);
+  const selectedSummaries = quoteSummaryCandidates.slice(0, summaryCap);
 
-  // Fetch shared T86 dates, US equity SEC facts/filings, and Yahoo v10 quoteSummaries in parallel
-  const [t86Payloads, secFactsEntries, quoteSummaryEntries] = await Promise.all([
+  // Fetch shared T86 dates, US SEC facts/filings, Yahoo quoteSummaries, and conditional TW E1-E3 tables in parallel
+  const [
+    t86Payloads,
+    secFactsEntries,
+    quoteSummaryEntries,
+    misEtfPayload,
+    etfRankRows,
+    twGovTables,
+    twMarginMap,
+    twFhMap,
+    tpexTables,
+  ] = await Promise.all([
     Promise.all(
       sharedTwDates.map(async (isoDate) => {
         const yyyymmdd = isoDate.replace(/-/g, "");
@@ -473,7 +521,46 @@ export async function runBatchWatchlistCheck(
         }
       }),
     ),
+    hasTwEtf
+      ? fetchTwOpenJson<{ a1?: Array<{ msgArray?: Array<Record<string, unknown>> }> }>(
+          "https://mis.twse.com.tw/stock/data/all_etf.txt",
+          300,
+        ).catch(() => null)
+      : Promise.resolve(null),
+    hasTwEtf
+      ? fetchTwOpenJson<GenericRecord[]>(
+          "https://openapi.twse.com.tw/v1/ETFReport/ETFRank",
+          3600,
+        ).catch(() => null)
+      : Promise.resolve(null),
+    hasTwEquity
+      ? fetchTwGovernanceSharedTables({ includeShortfallAndNews: false }).catch(() => null)
+      : Promise.resolve(null),
+    hasTwEquity ? fetchTwseMarginMap().catch(() => null) : Promise.resolve(null),
+    hasTwFh ? fetchTwseFhFinancialsMap().catch(() => null) : Promise.resolve(null),
+    hasTwOtcCandidate ? fetchTpexSharedTables().catch(() => null) : Promise.resolve(null),
   ]);
+
+  const misEtfMap = misEtfPayload ? parseMisEtfMap(misEtfPayload) : null;
+  if (misEtfMap && misEtfMap.size > 0) sourcesSet.add("TWSE MIS ETF 淨值與折溢價專區");
+
+  const etfDcaRankMap = new Map<string, number>();
+  if (Array.isArray(etfRankRows)) {
+    for (const r of etfRankRows) {
+      const code = typeof r.ETFsSecurityCode === "string" ? r.ETFsSecurityCode.trim() : "";
+      const rank = parseNumberOrNull(r.No);
+      if (code && rank != null) etfDcaRankMap.set(code, rank);
+    }
+    if (etfDcaRankMap.size > 0) sourcesSet.add("TWSE ETFReport 定期定額排行");
+  }
+  if (twGovTables) {
+    for (const s of twGovTables.sources) sourcesSet.add(s);
+  }
+  if (twMarginMap && twMarginMap.size > 0) sourcesSet.add("TWSE OpenAPI MI_MARGN");
+  if (twFhMap && twFhMap.size > 0) sourcesSet.add("TWSE OpenAPI 金控業季報");
+  if (tpexTables) {
+    for (const s of tpexTables.sources) sourcesSet.add(s);
+  }
 
   if (t86Payloads.some((p) => p.payload?.stat === "OK")) {
     sourcesSet.add("TWSE T86 三大法人買賣超日報");
@@ -595,45 +682,96 @@ export async function runBatchWatchlistCheck(
     let cashRatio: number | null = null;
     let debtRatio: number | null = null;
     let deferredRatio: number | null = null;
+    let pledgeRatioPct: number | undefined;
     let isDisposal: boolean | undefined;
     let isNotice = false;
+    let hasTwPenalty = false;
+    let hasTwInsiderSale = false;
+    let twUpcomingExDate: string | null = null;
     let insiderContinuousSelling: boolean | undefined;
     let secComplianceRedFlag: boolean | undefined;
+    let isFinancialSector = item.is_financial_sector;
 
     let twInstDigest: WatchlistCheckItemResult["tw_institutional_digest"] = null;
+    const cleanTwCode = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
 
     if (route.market === "TW" && twTables) {
-      const code = route.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
-      const bwRow = twTables.bwibbu?.get(code);
+      if (isFinancialSector === undefined && TW_FINANCIAL_HOLDING_CODES.has(cleanTwCode)) {
+        isFinancialSector = true;
+      }
+      const bwRow = twTables.bwibbu?.get(cleanTwCode);
       if (bwRow) {
         pe = parseNumberOrNull(bwRow.PEratio);
         pb = parseNumberOrNull(bwRow.PBratio);
         dividendYield = parseNumberOrNull(bwRow.DividendYield);
       }
-      const revRow = twTables.revenue?.get(code);
+      const revRow = twTables.revenue?.get(cleanTwCode);
       if (revRow) {
         revYoY = parseNumberOrNull(revRow["營業收入-去年同月增減(%)"]);
         cumRevYoY = parseNumberOrNull(revRow["累計營業收入-前期比較增減(%)"]);
       }
       if (twTables.punish) {
-        isDisposal = twTables.punish.has(code);
+        isDisposal = twTables.punish.has(cleanTwCode);
       }
       if (twTables.notice) {
-        isNotice = twTables.notice.has(code);
+        isNotice = twTables.notice.has(cleanTwCode);
+      }
+
+      // E3: Native TPEx OTC compliance & valuation when not listed on TWSE
+      if (!bwRow && tpexTables) {
+        const otcPer = tpexTables.peratio?.get(cleanTwCode);
+        if (otcPer) {
+          pe = otcPer.pe;
+          pb = otcPer.pb;
+          dividendYield = otcPer.dividend_yield_pct;
+        }
+        if (tpexTables.disposal) {
+          isDisposal = Boolean(isDisposal) || tpexTables.disposal.has(cleanTwCode);
+        }
+        if (tpexTables.warning) {
+          isNotice = isNotice || tpexTables.warning.has(cleanTwCode);
+        }
+      }
+
+      // E2: TWSE governance (pledge alert covering all buckets down to 20%以下, insider sale, penalty, ex-rights)
+      if (twGovTables && assetType === "equity") {
+        const gov = extractTwGovernanceForCode(twGovTables, cleanTwCode);
+        if (gov.pledge_alert_ratio_pct != null) {
+          pledgeRatioPct = gov.pledge_alert_ratio_pct;
+        } else if (bwRow && twGovTables.pledgeMap) {
+          // Listed TWSE equity absent from t187ap09_L (which lists all pledge buckets) => 0% director pledge
+          pledgeRatioPct = 0;
+        }
+        if (gov.has_insider_sale_filing) {
+          hasTwInsiderSale = true;
+          insiderContinuousSelling = true;
+        }
+        if (gov.has_regulatory_penalty) {
+          hasTwPenalty = true;
+        }
+        if (gov.upcoming_ex_dividend) {
+          twUpcomingExDate = gov.upcoming_ex_dividend.date;
+        }
+      }
+
+      // E3: Financial Holding official quarterly balance sheet debt ratio
+      const fhFin = twFhMap?.get(cleanTwCode);
+      if (fhFin && fhFin.debt_to_asset_ratio_pct != null) {
+        debtRatio = fhFin.debt_to_asset_ratio_pct;
       }
 
       const dayRecs: TwInstitutionalDayRecord[] = [];
       for (const { isoDate, payload } of t86Payloads) {
         if (!payload) continue;
-        const row = extractT86RowForCode(payload, code, isoDate);
+        const row = extractT86RowForCode(payload, cleanTwCode, isoDate);
         if (row) dayRecs.push(row);
       }
       let instSummary = summarizeInstitutionalFlow(dayRecs);
 
-      // TPEx OTC (.TWO) fallback via FinMind when TWSE BWIBBU_ALL & T86 have no entry
+      // TPEx OTC (.TWO) fallback via FinMind when TWSE T86 had no entry
       if (instSummary.days_available === 0 && !bwRow) {
-        const otcFallback = await fetchFinMindOtcFallback(code, options?.finmindToken);
-        if (otcFallback.valuation) {
+        const otcFallback = await fetchFinMindOtcFallback(cleanTwCode, options?.finmindToken);
+        if (otcFallback.valuation && pe == null && pb == null) {
           pe = otcFallback.valuation.pe;
           pb = otcFallback.valuation.pb;
           dividendYield = otcFallback.valuation.dividend_yield_pct;
@@ -645,12 +783,16 @@ export async function runBatchWatchlistCheck(
         }
       }
 
+      const marginSnap = twMarginMap?.get(cleanTwCode) ?? null;
+
       twInstDigest = {
         days_available: instSummary.days_available,
         sum_5d_foreign_shares: instSummary.sum_5d_foreign_shares,
         sum_5d_trust_shares: instSummary.sum_5d_trust_shares,
         total_streak_days: instSummary.total_streak_days,
         flow_signal: instSummary.flow_signal,
+        margin_utilization_pct: marginSnap?.margin_utilization_pct ?? null,
+        short_to_margin_ratio_pct: marginSnap?.short_to_margin_ratio_pct ?? null,
       };
     } else if (route.market === "US") {
       const sec = secResultByIdx.get(i);
@@ -670,7 +812,7 @@ export async function runBatchWatchlistCheck(
       }
     }
 
-    // Backfill valuation, analyst consensus, earnings catalyst & ETF digest from Yahoo quoteSummary
+    // Backfill valuation, analyst consensus, earnings catalyst & ETF digest from Yahoo quoteSummary + TW MIS ETF
     const ySum = yahooSummaryByIdx.get(i);
     if (ySum) {
       if (pe == null) pe = ySum.valuation.trailing_pe;
@@ -696,33 +838,46 @@ export async function runBatchWatchlistCheck(
           }
         : null;
 
+    const misEtf = route.market === "TW" && assetType === "etf" ? misEtfMap?.get(cleanTwCode) : undefined;
+    const twDcaRank = route.market === "TW" && assetType === "etf" ? (etfDcaRankMap.get(cleanTwCode) ?? null) : null;
+
     const etfDigest: WatchlistCheckItemResult["etf_digest"] =
-      assetType === "etf" && ySum?.etf_profile
+      assetType === "etf" && (ySum?.etf_profile || misEtf || twDcaRank != null)
         ? {
-            category: ySum.etf_profile.category,
-            expense_ratio_pct: ySum.etf_profile.expense_ratio_pct,
-            top_3_holdings: ySum.etf_profile.top_holdings.slice(0, 3).map((h) => ({
+            category: ySum?.etf_profile?.category ?? null,
+            expense_ratio_pct: ySum?.etf_profile?.expense_ratio_pct ?? null,
+            top_3_holdings: (ySum?.etf_profile?.top_holdings ?? []).slice(0, 3).map((h) => ({
               symbol: h.symbol || h.name,
               weight_pct: h.weight_pct,
             })),
+            estimated_nav: misEtf?.estimated_nav ?? null,
+            premium_discount_pct: misEtf?.premium_discount_pct ?? null,
+            daily_unit_change: misEtf?.daily_unit_change ?? null,
+            dca_rank: twDcaRank,
           }
         : null;
 
-    // Risk Radar (auto-wired with ETF mode & SEC/TWSE fields)
+    // Risk Radar (auto-wired with ETF mode, TW pledge/penalty/FH debt ratio, & US SEC fields)
+    const complianceFlag =
+      isDisposal !== undefined || hasTwPenalty
+        ? Boolean(isDisposal) || hasTwPenalty
+        : secComplianceRedFlag;
+
     const risk = evaluateRiskRadar({
       stock_code: route.normalizedCode,
       asset_type: assetType,
-      is_financial_sector: item.is_financial_sector,
+      is_financial_sector: isFinancialSector,
       debt_to_asset_ratio_pct: debtRatio ?? undefined,
       net_income_cash_ratio: cashRatio ?? undefined,
       revenue_yoy_pct: (cumRevYoY ?? revYoY) ?? undefined,
       fcf_margin_pct: fcfMargin ?? undefined,
       operating_margin_pct: opMargin ?? undefined,
       deferred_revenue_ratio_pct: deferredRatio ?? undefined,
+      tw_board_pledged_ratio_pct: pledgeRatioPct,
       major_shareholder_continuous_selling: insiderContinuousSelling,
       single_day_change_pct: y.change_pct ?? undefined,
       abnormal_move_trigger: detectAbnormalMove(route.market, y.change_pct),
-      has_investigation_or_disposal_or_delisting: isDisposal ?? secComplianceRedFlag,
+      has_investigation_or_disposal_or_delisting: complianceFlag,
     });
 
     if (risk.light === "🟢") lightsSummary.green++;
@@ -733,8 +888,22 @@ export async function runBatchWatchlistCheck(
     // Key highlight flags
     const flags: string[] = [];
     if (isDisposal) flags.push("🔴 處置股");
+    if (hasTwPenalty) flags.push("🔴 金管會裁罰");
     if (secComplianceRedFlag) flags.push("🔴 SEC合規預警");
-    if (insiderContinuousSelling) flags.push("⚠️ 內部人頻繁申報售股(Form 144)");
+    if (pledgeRatioPct != null && pledgeRatioPct >= 50) {
+      flags.push(`🔴 董監高質押(${pledgeRatioPct}%)`);
+    }
+    if (hasTwInsiderSale) {
+      flags.push("⚠️ 內部人申報轉讓");
+    } else if (insiderContinuousSelling) {
+      flags.push("⚠️ 內部人頻繁申報售股(Form 144)");
+    }
+    if (etfDigest?.premium_discount_pct != null && etfDigest.premium_discount_pct >= 1.5) {
+      flags.push(`⚠️ ETF溢價偏高(+${etfDigest.premium_discount_pct}%)`);
+    }
+    if (twUpcomingExDate) {
+      flags.push(`📅 除權息(${twUpcomingExDate})`);
+    }
     if (consensusAndEvents?.is_earnings_imminent && consensusAndEvents.next_earnings_date) {
       flags.push(`📅 財報前夕(${consensusAndEvents.next_earnings_date})`);
     }
@@ -757,8 +926,10 @@ export async function runBatchWatchlistCheck(
     if (
       risk.light === "🔴" ||
       isDisposal ||
+      hasTwPenalty ||
       secComplianceRedFlag ||
       consensusAndEvents?.is_earnings_imminent ||
+      (etfDigest?.premium_discount_pct != null && etfDigest.premium_discount_pct >= 1.5) ||
       (twInstDigest && twInstDigest.total_streak_days <= -5)
     ) {
       notableAlerts.push(`${route.normalizedCode}: ${flags.join("、") || risk.summary_line}`);

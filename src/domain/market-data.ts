@@ -15,6 +15,20 @@ import { routeSymbol, type MarketCode } from "./routing.js";
 import { fetchUsSecFinancials, type UsSecFinancialsResult } from "./sec-edgar.js";
 import { fetchTwseInstitutionalFlow, type TwInstitutionalFlowResult } from "./tw-institutional.js";
 import {
+  extractTwGovernanceForCode,
+  fetchTpexSharedTables,
+  fetchTwEtfIntel,
+  fetchTwGovernanceSharedTables,
+  fetchTwOpenJson,
+  fetchTwseFhFinancialsMap,
+  fetchTwseMarginMap,
+  TW_FINANCIAL_HOLDING_CODES,
+  type TwEtfIntel,
+  type TwGovernanceAndEvents,
+  type TwseFhQuarterlyFinancials,
+  type TwseMarginSnapshot,
+} from "./tw-open-intel.js";
+import {
   fetchYahooChartResilient,
   fetchYahooQuoteSummary,
   fetchYahooSearchAndNews,
@@ -24,11 +38,16 @@ import {
   type YahooSearchCandidate,
 } from "./yahoo-client.js";
 
-export type { YahooChartResult, YahooNewsHeadline, YahooQuoteSummaryResult, YahooSearchCandidate };
-
-const FETCH_TIMEOUT_MS = 8000;
-const USER_AGENT =
-  "Mozilla/5.0 (compatible; invest-committee-mcp/1.0; +https://github.com/b8801122-wq/invest-committee)";
+export type {
+  TwEtfIntel,
+  TwGovernanceAndEvents,
+  TwseFhQuarterlyFinancials,
+  TwseMarginSnapshot,
+  YahooChartResult,
+  YahooNewsHeadline,
+  YahooQuoteSummaryResult,
+  YahooSearchCandidate,
+};
 
 export interface TwExtrasResult {
   valuation: {
@@ -73,6 +92,10 @@ export interface StockSnapshotResult {
   tw_compliance_and_daytrading: DayTradingGateStatus | null;
   tw_institutional_flow: TwInstitutionalFlowResult | null;
   tw_finmind_fundamentals: TwFinMindFundamentalsResult | null;
+  tw_etf_intel: TwEtfIntel | null;
+  tw_governance_and_events: TwGovernanceAndEvents | null;
+  tw_margin_snapshot: TwseMarginSnapshot | null;
+  tw_fh_financials: TwseFhQuarterlyFinancials | null;
   us_sec_financials: UsSecFinancialsResult | null;
   yahoo_quote_summary: YahooQuoteSummaryResult | null;
   recent_news: YahooNewsHeadline[];
@@ -92,20 +115,6 @@ function parseNumberOrNull(value: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
-}
-
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<T> {
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
-  }
-  return (await response.json()) as T;
 }
 
 export async function fetchYahooHistory(
@@ -135,25 +144,25 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
   const sources: string[] = [];
 
   const [bwibbuRes, revRes, punishRes, noticeRes, dtRes] = await Promise.allSettled([
-    fetchJsonWithTimeout<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL",
-      6000,
+      3600,
     ),
-    fetchJsonWithTimeout<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/opendata/t187ap05_L",
-      6000,
+      3600,
     ),
-    fetchJsonWithTimeout<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/announcement/punish",
-      6000,
+      1800,
     ),
-    fetchJsonWithTimeout<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/announcement/notice",
-      6000,
+      1800,
     ),
-    fetchJsonWithTimeout<GenericRecord[]>(
+    fetchTwOpenJson<GenericRecord[]>(
       "https://openapi.twse.com.tw/v1/exchangeReport/TWTB4U",
-      6000,
+      3600,
     ),
   ]);
 
@@ -162,17 +171,17 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
   let pb: number | null = null;
   let dividendYield: number | null = null;
   let valSource = "未獲取（TWSE BWIBBU_ALL 無資料或屬上櫃股）";
+  let foundInTwse = false;
 
   if (bwibbuRes.status === "fulfilled" && Array.isArray(bwibbuRes.value)) {
     const row = findByCode(bwibbuRes.value, code);
     if (row) {
+      foundInTwse = true;
       pe = parseNumberOrNull(row.PEratio);
       pb = parseNumberOrNull(row.PBratio);
       dividendYield = parseNumberOrNull(row.DividendYield);
       valSource = "TWSE OpenAPI BWIBBU_ALL";
       sources.push(valSource);
-    } else {
-      missing.push("tw_valuation(PE/PB/殖利率)");
     }
   } else {
     missing.push("tw_valuation(TWSE API逾時或失敗)");
@@ -210,7 +219,7 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
   if (punishRes.status === "fulfilled" && Array.isArray(punishRes.value)) {
     isDisposal = Boolean(findByCode(punishRes.value, code));
     sources.push("TWSE OpenAPI announcement/punish");
-    gateNotes.push(`處置名單已核對(${isDisposal ? "是" : "否"})`);
+    gateNotes.push(`上市處置名單已核對(${isDisposal ? "是" : "否"})`);
   } else {
     missing.push("tw_disposal_status");
     gateNotes.push("處置名單未獲取");
@@ -219,21 +228,50 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
   if (noticeRes.status === "fulfilled" && Array.isArray(noticeRes.value)) {
     isNotice = Boolean(findByCode(noticeRes.value, code));
     sources.push("TWSE OpenAPI announcement/notice");
-    gateNotes.push(`注意股名單已核對(${isNotice ? "是" : "否"})`);
+    gateNotes.push(`上市注意股名單已核對(${isNotice ? "是" : "否"})`);
   } else {
     missing.push("tw_notice_status");
+  }
+
+  // E3: TPEx OTC native compliance & valuation check when not found in TWSE BWIBBU_ALL
+  if (!foundInTwse) {
+    const tpex = await fetchTpexSharedTables().catch(() => null);
+    if (tpex) {
+      const otcPer = tpex.peratio?.get(code);
+      if (otcPer) {
+        pe = otcPer.pe;
+        pb = otcPer.pb;
+        dividendYield = otcPer.dividend_yield_pct;
+        valSource = "TPEx OpenAPI 上櫃估值";
+        sources.push(valSource);
+      } else if (bwibbuRes.status === "fulfilled") {
+        missing.push("tw_valuation(PE/PB/殖利率)");
+      }
+      if (tpex.disposal) {
+        const otcDisp = tpex.disposal.has(code);
+        isDisposal = Boolean(isDisposal) || otcDisp;
+        sources.push("TPEx OpenAPI 上櫃處置股");
+        gateNotes.push(`上櫃處置名單已核對(${otcDisp ? "是" : "否"})`);
+      }
+      if (tpex.warning) {
+        const otcWarn = tpex.warning.has(code);
+        isNotice = Boolean(isNotice) || otcWarn;
+        sources.push("TPEx OpenAPI 上櫃注意股");
+        gateNotes.push(`上櫃注意名單已核對(${otcWarn ? "是" : "否"})`);
+      }
+    } else if (bwibbuRes.status === "fulfilled") {
+      missing.push("tw_valuation(PE/PB/殖利率)");
+    }
   }
 
   if (dtRes.status === "fulfilled" && Array.isArray(dtRes.value)) {
     const row = findByCode(dtRes.value, code);
     if (row) {
-      // TWTB4U lists daily day-trading stats/targets for TWSE listed stocks
       const suspension = typeof row.Suspension === "string" ? row.Suspension.trim() : "";
       isEligibleDt = suspension === "" || suspension === "N";
       sources.push("TWSE OpenAPI TWTB4U");
       gateNotes.push("已比對上市當日沖銷資料");
     } else {
-      // Could be OTC (.TWO) or not in today's TWSE list; keep null rather than guessing false
       isEligibleDt = null;
       missing.push("tw_daytrading_eligibility(可能為上櫃股或非上市當沖清單)");
       gateNotes.push("上市 TWTB4U 未見此代碼，請向券商確認當沖資格");
@@ -265,7 +303,7 @@ export async function fetchTwseExtras(stockCode: string): Promise<TwExtrasResult
       source_note: gateNotes.join("；"),
     },
     missing_fields: missing,
-    sources_used: sources,
+    sources_used: [...new Set(sources)],
   };
 }
 
@@ -322,6 +360,10 @@ export async function fetchStockSnapshot(
         tw_compliance_and_daytrading: null,
         tw_institutional_flow: null,
         tw_finmind_fundamentals: null,
+        tw_etf_intel: null,
+        tw_governance_and_events: null,
+        tw_margin_snapshot: null,
+        tw_fh_financials: null,
         us_sec_financials: null,
         yahoo_quote_summary: null,
         recent_news: [],
@@ -375,6 +417,10 @@ export async function fetchStockSnapshot(
         tw_compliance_and_daytrading: twExtras?.gate ?? null,
         tw_institutional_flow: null,
         tw_finmind_fundamentals: null,
+        tw_etf_intel: null,
+        tw_governance_and_events: null,
+        tw_margin_snapshot: null,
+        tw_fh_financials: null,
         us_sec_financials: null,
         yahoo_quote_summary: null,
         recent_news: [],
@@ -393,9 +439,22 @@ export async function fetchStockSnapshot(
 
   const y = yahooRes.data;
   const assetTypeHint = inferAssetTypeHint(routed.market, routed.normalizedCode, y.instrument_type);
+  const cleanTwCode = routed.normalizedCode.replace(/\.(TW|TWO)$/i, "").trim();
+  const isTwEtf = routed.market === "TW" && assetTypeHint === "etf";
+  const isTwEquity = routed.market === "TW" && assetTypeHint !== "etf";
+  const isTwFh = isTwEquity && TW_FINANCIAL_HOLDING_CODES.has(cleanTwCode);
 
-  // Enrich in parallel: TWSE T86 / SEC EDGAR / Yahoo v10 quoteSummary (consensus, events, ETF) / recent news
-  const [twInstRaw, usSecFin, yahooSummary, yahooNewsRes] = await Promise.all([
+  // Enrich in parallel: TWSE T86 / SEC EDGAR / Yahoo v10 quoteSummary / News / TW E1-E3 Intel
+  const [
+    twInstRaw,
+    usSecFin,
+    yahooSummary,
+    yahooNewsRes,
+    twEtfIntel,
+    twGovTables,
+    twMarginMap,
+    twFhMap,
+  ] = await Promise.all([
     routed.market === "TW"
       ? fetchTwseInstitutionalFlow(
           routed.normalizedCode,
@@ -410,7 +469,17 @@ export async function fetchStockSnapshot(
       candidates: [],
       news: [],
     })),
+    isTwEtf ? fetchTwEtfIntel(cleanTwCode, { includeProfile: true }).catch(() => null) : Promise.resolve(null),
+    isTwEquity
+      ? fetchTwGovernanceSharedTables({ includeShortfallAndNews: true }).catch(() => null)
+      : Promise.resolve(null),
+    routed.market === "TW" ? fetchTwseMarginMap().catch(() => null) : Promise.resolve(null),
+    isTwFh ? fetchTwseFhFinancialsMap().catch(() => null) : Promise.resolve(null),
   ]);
+
+  const twGovEvents = twGovTables ? extractTwGovernanceForCode(twGovTables, cleanTwCode) : null;
+  const twMarginSnap = twMarginMap ? (twMarginMap.get(cleanTwCode) ?? null) : null;
+  const twFhFin = twFhMap ? (twFhMap.get(cleanTwCode) ?? null) : null;
 
   let twInstFlow = twInstRaw;
   let twFinMind: TwFinMindFundamentalsResult | null = null;
@@ -425,7 +494,7 @@ export async function fetchStockSnapshot(
     });
     twFinMind = fmRes.fundamentals;
 
-    // Backfill valuation from FinMind PER when TWSE BWIBBU_ALL had no entry (e.g. TPEx OTC .TWO)
+    // Backfill valuation from FinMind PER when TWSE & TPEx had no entry
     if (
       twValuation &&
       twValuation.pe === null &&
@@ -436,7 +505,7 @@ export async function fetchStockSnapshot(
         pe: twFinMind.valuation_5y.pe,
         pb: twFinMind.valuation_5y.pb,
         dividend_yield_pct: twFinMind.valuation_5y.dividend_yield_pct,
-        source: "FinMind TaiwanStockPER（上櫃/歷史退回源）",
+        source: "FinMind TaiwanStockPER（歷史退回源）",
       };
     }
 
@@ -454,6 +523,14 @@ export async function fetchStockSnapshot(
   if (twInstFlow && twInstFlow.days_available > 0 && !sources.includes(twInstFlow.source)) {
     sources.push(twInstFlow.source);
   }
+  if (twEtfIntel) sources.push(twEtfIntel.source);
+  if (twGovEvents) {
+    for (const s of twGovEvents.sources) {
+      if (!sources.includes(s)) sources.push(s);
+    }
+  }
+  if (twMarginSnap) sources.push(twMarginSnap.source);
+  if (twFhFin) sources.push(twFhFin.source);
   if (twFinMind && (twFinMind.status === "ok" || twFinMind.status === "partial")) {
     sources.push(twFinMind.source);
   }
@@ -470,7 +547,7 @@ export async function fetchStockSnapshot(
   const degradedReasons: string[] = [];
   if (routed.market === "TW") {
     degradedReasons.push(
-      "遠端 Cloudflare Worker 無法存取本機 twstock Docker / Futu OpenD，改用 Yahoo Finance v8/v10、TWSE OpenAPI/T86 與 FinMind API v4 公開源。",
+      "遠端 Cloudflare Worker 改用 Yahoo Finance v8/v10、TWSE/TPEx OpenAPI、MIS ETF 淨值專區與 FinMind API v4 公開源。",
     );
   } else if (routed.market === "US") {
     degradedReasons.push(
@@ -491,7 +568,6 @@ export async function fetchStockSnapshot(
         )
       : [...(twExtras?.missing_fields ?? [])];
 
-  // Clear tw_valuation missing flag if FinMind successfully backfilled it (e.g. OTC .TWO)
   if (twValuation && (twValuation.pe != null || twValuation.pb != null)) {
     missingFields = missingFields.filter((f) => !f.startsWith("tw_valuation"));
   }
@@ -534,11 +610,15 @@ export async function fetchStockSnapshot(
       tw_compliance_and_daytrading: twExtras?.gate ?? null,
       tw_institutional_flow: twInstFlow,
       tw_finmind_fundamentals: twFinMind,
+      tw_etf_intel: twEtfIntel,
+      tw_governance_and_events: twGovEvents,
+      tw_margin_snapshot: twMarginSnap,
+      tw_fh_financials: twFhFin,
       us_sec_financials: usSecFin,
       yahoo_quote_summary: yahooSummary,
       recent_news: yahooNewsRes.news,
       suggested_candidates: [],
-      data_sources: sources,
+      data_sources: [...new Set(sources)],
       degraded_reasons: degradedReasons,
       missing_fields: missingFields,
       fetch_time_utc: nowIso,

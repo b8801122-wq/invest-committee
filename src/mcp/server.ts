@@ -10,19 +10,21 @@ import { fetchStockSnapshot, fetchTwseExtras, fetchYahooHistory } from "../domai
 import { analyzePortfolioAllocation } from "../domain/portfolio-opt.js";
 import { evaluateRiskRadar } from "../domain/risk-radar.js";
 import { routeSymbol } from "../domain/routing.js";
+import { fetchTwMarketContext } from "../domain/tw-open-intel.js";
 
 export const SERVER_INFO = {
   name: "invest-committee-mcp",
   title: "Invest Committee — TW/US Stock Research & Portfolio MCP",
-  version: "1.2.0",
+  version: "1.3.0",
   description:
-    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/FinMind/SEC EDGAR & Yahoo consensus/ETF/earnings intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
+    "Multi-market institutional stock research MCP server: adjusted technical indicators, TWSE/TPEx/MIS ETF/TAIFEX/FinMind/SEC EDGAR & Yahoo consensus intelligence, 4D risk radar, HRP portfolio optimization & buy-only DCA rebalancing.",
   websiteUrl: "https://github.com/b8801122-wq/invest-committee",
 } as const;
 
 export const TOOL_NAMES = [
   "get_stock_snapshot",
   "batch_watchlist_check",
+  "get_tw_market_context",
   "analyze_portfolio_allocation",
   "calculate_technical_indicators",
   "evaluate_fundamentals",
@@ -227,6 +229,75 @@ const SnapshotOutputSchema = z.object({
         .nullable(),
       source: z.string(),
       note: z.string().nullable(),
+    })
+    .nullable(),
+  tw_etf_intel: z
+    .object({
+      nav_date: z.string().nullable(),
+      market_price: z.number().nullable(),
+      estimated_nav: z.number().nullable(),
+      premium_discount_pct: z.number().nullable(),
+      premium_warning: z.string().nullable(),
+      issued_units: z.number().nullable(),
+      daily_unit_change: z.number().nullable(),
+      flow_signal: z.string().nullable(),
+      fund_type: z.string().nullable(),
+      tracking_index: z.string().nullable(),
+      dca_rank: z.number().nullable(),
+      dca_accounts: z.number().nullable(),
+      source: z.string(),
+    })
+    .nullable(),
+  tw_governance_and_events: z
+    .object({
+      pledge_alert_ratio_pct: z.number().nullable(),
+      has_high_pledge_alert: z.boolean().nullable(),
+      has_director_shortfall: z.boolean().nullable(),
+      has_regulatory_penalty: z.boolean().nullable(),
+      penalty_summary: z.string().nullable(),
+      has_insider_sale_filing: z.boolean().nullable(),
+      insider_sale_summary: z.string().nullable(),
+      upcoming_ex_dividend: z
+        .object({
+          date: z.string(),
+          type: z.string(),
+          cash_dividend: z.number().nullable(),
+          stock_dividend_ratio: z.number().nullable(),
+        })
+        .nullable(),
+      recent_material_news: z.array(
+        z.object({
+          date: z.string(),
+          subject: z.string(),
+        }),
+      ),
+      sources: z.array(z.string()),
+    })
+    .nullable(),
+  tw_margin_snapshot: z
+    .object({
+      margin_balance_lots: z.number().nullable(),
+      margin_1d_change_lots: z.number().nullable(),
+      margin_utilization_pct: z.number().nullable(),
+      short_balance_lots: z.number().nullable(),
+      short_1d_change_lots: z.number().nullable(),
+      short_to_margin_ratio_pct: z.number().nullable(),
+      margin_note: z.string().nullable(),
+      source: z.string(),
+    })
+    .nullable(),
+  tw_fh_financials: z
+    .object({
+      period: z.string(),
+      net_revenue_thousand_twd: z.number().nullable(),
+      net_income_thousand_twd: z.number().nullable(),
+      eps_twd: z.number().nullable(),
+      total_assets_thousand_twd: z.number().nullable(),
+      total_liabilities_thousand_twd: z.number().nullable(),
+      total_equity_thousand_twd: z.number().nullable(),
+      debt_to_asset_ratio_pct: z.number().nullable(),
+      bvps_twd: z.number().nullable(),
+      source: z.string(),
     })
     .nullable(),
   us_sec_financials: z
@@ -696,6 +767,10 @@ const BatchWatchlistOutputSchema = z.object({
               weight_pct: z.number(),
             }),
           ),
+          estimated_nav: z.number().nullable(),
+          premium_discount_pct: z.number().nullable(),
+          daily_unit_change: z.number().nullable(),
+          dca_rank: z.number().nullable(),
         })
         .nullable(),
       tw_institutional_digest: z
@@ -705,6 +780,8 @@ const BatchWatchlistOutputSchema = z.object({
           sum_5d_trust_shares: z.number().nullable(),
           total_streak_days: z.number(),
           flow_signal: z.string(),
+          margin_utilization_pct: z.number().nullable(),
+          short_to_margin_ratio_pct: z.number().nullable(),
         })
         .nullable(),
       technical_digest: z
@@ -1290,6 +1367,64 @@ export function createInvestCommitteeServer(options: ServerRuntimeOptions = {}):
     },
     withToolTelemetry("get_committee_guide", async ({ topic }) => {
       const result = getCommitteeGuide(topic);
+      return toToolResult(result as unknown as Record<string, unknown>);
+    }),
+  );
+
+  // 10. get_tw_market_context
+  server.registerTool(
+    "get_tw_market_context",
+    {
+      title: "Taiwan Market Context & FX",
+      description:
+        "取得台股大盤風控總覽：加權指數、外資台指期淨未平倉、選擇權 Put/Call 比、台股開休市日曆與即時 USD/TWD 匯率。",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        as_of_taipei_date: z.string(),
+        market_calendar: z.object({
+          is_weekend_or_holiday_today: z.boolean(),
+          today_note: z.string(),
+          upcoming_holidays_14d: z.array(
+            z.object({
+              date: z.string(),
+              name: z.string(),
+              weekday: z.string(),
+            }),
+          ),
+        }),
+        taiex: z.object({
+          date: z.string().nullable(),
+          close: z.number().nullable(),
+          change_pct: z.number().nullable(),
+          fifty_two_week_high: z.number().nullable(),
+          fifty_two_week_low: z.number().nullable(),
+        }),
+        usd_twd_fx: z.object({
+          date: z.string().nullable(),
+          rate: z.number().nullable(),
+          change_pct_1d: z.number().nullable(),
+          change_pct_5d: z.number().nullable(),
+          note: z.string(),
+        }),
+        taifex_derivatives: z.object({
+          date: z.string().nullable(),
+          tx_foreign_net_oi_contracts: z.number().nullable(),
+          tx_foreign_daily_change_contracts: z.number().nullable(),
+          tx_trust_net_oi_contracts: z.number().nullable(),
+          tx_dealer_net_oi_contracts: z.number().nullable(),
+          options_put_call_oi_ratio_pct: z.number().nullable(),
+          options_put_call_volume_ratio_pct: z.number().nullable(),
+          derivatives_sentiment: z.string(),
+        }),
+        regime_summary: z.string(),
+        data_sources: z.array(z.string()),
+        disclaimer: z.string(),
+        fetch_time_utc: z.string(),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    withToolTelemetry("get_tw_market_context", async () => {
+      const result = await fetchTwMarketContext();
       return toToolResult(result as unknown as Record<string, unknown>);
     }),
   );
